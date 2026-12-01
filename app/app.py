@@ -12,7 +12,7 @@ An open `agentskills.io` (`SKILL.md` + `.zip`) & Google Cloud Agent Registry stu
   3. Full Visual DAG Studio (Fan-Out / Fan-In, Conditions, HITL Gates, Guardrails, Sub-Skills)
      with lossless round-trip `SKILL.md` compilation and compliant `.zip` bundle export.
   4. 4-Pillar Skill Sprawl & Governance Center, Prompt Routing Stress-Test Simulator,
-     Cloud Run IAP awareness (`X-Goog-Authenticated-User-Email`), and Google Material 3 Light/Dark UI.
+     Cloud Run IAP awareness (`X-Goog-Authenticated-User-Email`), and a light/dark web UI.
 """
 
 from __future__ import annotations

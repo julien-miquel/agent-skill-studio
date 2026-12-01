@@ -1,7 +1,7 @@
 """Zero-CDN client-side JavaScript engine for Agent Skill Studio.
 
 Includes:
-  - Light/Dark 2-state theme controller (`dark-mode-toggle` compliant + cross-tab sync)
+  - Light/dark theme controller with persisted preference and cross-tab sync
   - Native `popover="auto"` positioning + zero-CDN fallback for browsers without Popover API
   - Kahn's topological sort + 3-color DFS Cycle Guard (`validateDagAcyclicJS`)
   - Lossless English `SKILL.md` serializer & Mermaid source generator

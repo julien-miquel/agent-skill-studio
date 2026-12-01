@@ -16,7 +16,7 @@ html:has(meta[name="color-scheme"][content="light"]) {
 }
 :root {
 
-  /* Google Material 3 Brand & Semantic Palette */
+  /* Brand & Semantic Palette */
   --g-blue: light-dark(#1A73E8, #8AB4F8);
   --g-blue-hover: light-dark(#1557B0, #AECBFA);
   --g-blue-on-fill: light-dark(#FFFFFF, #062E6F);
@@ -40,7 +40,7 @@ html:has(meta[name="color-scheme"][content="light"]) {
   --gcp-cyan: var(--g-cyan);
   --gcp-indigo: var(--g-indigo);
 
-  /* Calm Google Surfaces */
+  /* Surfaces */
   --bg-app: light-dark(#F8F9FA, #131314);
   --bg-card: light-dark(#FFFFFF, #1E1F20);
   --bg-elevated: light-dark(rgba(255, 255, 255, 0.94), rgba(30, 31, 32, 0.94));
@@ -57,7 +57,7 @@ html:has(meta[name="color-scheme"][content="light"]) {
   --text-muted: light-dark(#5F6368, #C4C7C5);
   --text-dim: light-dark(#747775, #8E918F);
 
-  /* Soft Material 3 Tints */
+  /* Semantic Tints */
   --tint-blue-bg: light-dark(#E8F0FE, rgba(138, 180, 248, 0.14));
   --tint-blue-bd: light-dark(#D2E3FC, rgba(138, 180, 248, 0.30));
   --tint-green-bg: light-dark(#E6F4EA, rgba(129, 201, 149, 0.14));
@@ -136,7 +136,7 @@ html:has(meta[name="color-scheme"][content="dark"]) .theme-icon-light { display:
 html:has(meta[name="color-scheme"][content="light"]) .theme-icon-dark { display: inline-flex; }
 html:has(meta[name="color-scheme"][content="light"]) .theme-icon-light { display: none; }
 
-/* ========= Clean Single-Row Google Top Bar (56px, < 8% viewport) ========= */
+/* ========= Top Navigation Bar ========= */
 header.topbar {
   height: var(--topbar-h);
   flex-shrink: 0;
@@ -206,7 +206,7 @@ header.topbar {
   flex-shrink: 0;
 }
 
-/* Calm Status Chips in Top Bar */
+/* Status Chips in Top Bar */
 .status-chip {
   display: inline-flex;
   align-items: center;
@@ -299,7 +299,7 @@ header.topbar {
   color: var(--text-muted);
 }
 
-/* ========= Material 3 Pill Buttons ========= */
+/* ========= Pill Buttons ========= */
 .btn, button.btn-action, button.btn-secondary, button.btn-danger, button.btn-ghost, button.btn-cloud {
   display: inline-flex;
   align-items: center;
@@ -458,7 +458,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   overflow: hidden;
 }
 
-/* ========= Breathable Collapsible Sidebar ========= */
+/* ========= Collapsible Sidebar ========= */
 aside {
   width: var(--sidebar-w);
   flex-shrink: 0;
@@ -584,7 +584,7 @@ body.studio-active.sidebar-collapsed aside {
   font-weight: 600;
 }
 
-/* Collapsible Filter Drawer (closed by default to keep 80%+ of sidebar for skills) */
+/* Collapsible Filter Drawer */
 .subfilter-bar {
   padding: 8px 12px 10px;
   border-top: 1px solid var(--border);
@@ -651,7 +651,7 @@ body.studio-active.sidebar-collapsed aside {
   border-bottom: 1px solid var(--border);
 }
 
-/* Clean Google-Style Skill List */
+/* Skill Catalog List */
 .skill-list {
   flex: 1;
   overflow-y: auto;
@@ -731,7 +731,7 @@ body.studio-active.sidebar-collapsed aside {
   flex-wrap: wrap;
 }
 
-/* Source & Category Pills (calm, restrained) */
+/* Source & Category Pills */
 .src-pill {
   display: inline-flex;
   align-items: center;
@@ -791,7 +791,7 @@ body.studio-active.sidebar-collapsed aside {
   text-decoration: line-through;
 }
 
-/* ========= Main Content Area — Open, Airy Google Workspace ========= */
+/* ========= Main Content Area ========= */
 main {
   flex: 1;
   overflow-y: auto;
@@ -934,7 +934,7 @@ details.meta-disclosure[open] > summary .chev {
 .metric-val.ok { color: var(--g-green); }
 .metric-val.bad { color: var(--g-red); }
 
-/* Material 3 Underlined Navigation Tabs (integrated cleanly into header bottom) */
+/* Underlined Navigation Tabs */
 .tabs {
   display: flex;
   gap: 4px;
@@ -1449,7 +1449,7 @@ input[type="file"]::file-selector-button:hover {
   letter-spacing: 0.04em;
 }
 
-/* Native Modal Dialogs (Material 3 24px radius, scroll-lock safe) */
+/* Native Modal Dialogs */
 dialog {
   border: 1px solid var(--border);
   border-radius: 20px;
@@ -1615,7 +1615,7 @@ dialog::backdrop {
 .global-drop-box h2 { margin: 12px 0 6px; font-size: 18px; font-weight: 500; }
 .global-drop-box p { margin: 0; font-size: 13px; color: var(--text-muted); }
 
-/* Toast Region (Google Snackbar style) */
+/* Toast Notifications */
 .toast-stack {
   position: fixed;
   bottom: 20px;
@@ -1645,7 +1645,7 @@ dialog::backdrop {
 .empty-state { text-align: center; padding: 56px 24px; color: var(--text-muted); }
 .empty-state h2 { color: var(--text-main); font-weight: 500; margin: 0 0 8px; }
 
-/* ========= Governance & Skill Sprawl Center (Material 3) ========= */
+/* ========= Governance & Skill Sprawl Center ========= */
 .sprawl-hero {
   display: flex;
   justify-content: space-between;

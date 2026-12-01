@@ -24,7 +24,7 @@ Teams scaling AI agent skills across local repositories, GitHub, **Google Cloud 
 | Light & Dark Modes | Visual DAG Studio |
 | :---: | :---: |
 | ![Dark Mode](assets/ui_flow_dark.png) | ![Visual DAG Studio](assets/ui_studio_light.png) |
-| **Native Light (`#FFFFFF`) & Dark (`#131314`) Themes** with instant toggle and zero flash of unstyled content. | **3-Pane Visual DAG Studio** with color-coded block palette, Kahn's cycle guard, Undo/Redo, Auto-layout, and live node/edge inspector. |
+| **Native Light & Dark Themes** with instant switching and persisted user preference. | **3-Pane Visual DAG Studio** with color-coded block palette, Kahn's cycle guard, Undo/Redo, Auto-layout, and live node/edge inspector. |
 
 | Governance & Prompt Routing Simulator | Live Zero-CDN Mermaid Compiler |
 | :---: | :---: |
@@ -35,7 +35,7 @@ Teams scaling AI agent skills across local repositories, GitHub, **Google Cloud 
 
 ## Key Capabilities
 
-- **Multi-Source Runtime Hub** (accessible from the single-row `Connect` popover menu):
+- **Multi-Source Runtime Hub** (accessible from the `Connect` menu):
   - **Google Cloud Agent Registry (`v1alpha`)** — live discovery of locations & catalogs (Private Org, Gemini Enterprise Store, Google Cloud Official) with parallel `.zip` hydration.
   - **Gemini Enterprise Skills Store** — regional routing (`global`, `eu`, `us`) and live Discovery Engine app attachment inspection.
   - **GitHub & HTTPS URLs** — recursive repository/subfolder import via Git Trees API with strict SSRF protection.
@@ -74,7 +74,7 @@ flowchart LR
         SPRAWL["4-Pillar Governance Engine\n• TF-IDF Overlap & Routing Sim\n• Cross-Source & Tool Drift\n• Ownership & HITL Audits"]
     end
 
-    subgraph UI["3. Google Material 3 Studio UI (Zero-CDN / Strict CSP)"]
+    subgraph UI["3. Interactive Studio UI (Zero-CDN / Strict CSP)"]
         FLOW["Flow & Dry-Run Simulator\n• 10%-200% Zoom · Parallel Waves\n• IF/ELSE & Human Gate Approval"]
         STUDIO["Visual DAG Studio & Mermaid\n• Drag/Wire Blocks · Undo/Redo\n• Live Zero-CDN Mermaid Compiler"]
         GOV["Governance & Remediation Center\n• Routing Collision Stress-Test\n• 1-Click Merge, Disambiguate, Bind"]
@@ -117,7 +117,7 @@ cd agent-skill-studio
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r app/requirements.txt
 
-# Launch interactive studio with bundled flagship DAG examples
+# Launch interactive studio with bundled DAG examples
 python3 app/app.py serve --skills-dir examples --port 8080
 ```
 
@@ -166,12 +166,12 @@ agent-skill-studio/
 │   ├── connectors.py          # Agent Registry, GE Skills Store, GitHub, Upload & Cloud Publishers
 │   ├── dag_engine.py          # Kahn topological waves, 3-color DFS cycle guard, SKILL.md serializer
 │   ├── sprawl_engine.py       # 4-pillar Skill Sprawl analysis, routing simulator & remediations
-│   ├── portal_ui.py           # Zero-CDN Google Material 3 HTML shell + popovers + dialogs
-│   ├── portal_styles.py       # Google Light/Dark CSS design system (`light-dark()`)
+│   ├── portal_ui.py           # Zero-CDN HTML shell, popovers, and modal dialogs
+│   ├── portal_styles.py       # Light and dark CSS design system (`light-dark()`)
 │   ├── portal_script.py       # Interactive SVG DAG canvas, Zoom HUD, Dry-Run, Mermaid compiler
 │   ├── portal_sprawl_js.py    # Client-side Sprawl & Governance workbench
 │   └── requirements.txt       # Minimal pinned dependencies (PyYAML, google-auth, requests)
-├── examples/                  # Flagship Acyclic DAG skill bundles (100% PASS)
+├── examples/                  # Bundled acyclic DAG skill examples
 │   ├── enterprise-dag-orchestrator/
 │   ├── fx-reconciliation/
 │   └── monthly-ebit-flash-close/

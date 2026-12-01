@@ -1,12 +1,12 @@
-"""Zero-CDN Google Material Design 3 HTML shell for Agent Skill Studio.
+"""Zero-CDN HTML shell for Agent Skill Studio.
 
-Renders a single self-contained English HTML page (strict CSP / `about:srcdoc` safe,
-zero external CDN scripts) featuring:
-  - Calm single-row 56px top bar with sidebar toggle, source status, governance health,
-    a native `popover="auto"` Connect menu, `+ New skill`, theme toggle, and identity pill
-  - Breathable collapsible sidebar with rounded search + on-demand filter drawer
-  - All 6 native `<dialog>` modals (Sources Hub, Cloud Publish, New Skill, Delete,
-    Assign Owner, Bind MCP Tool) with zero emoji noise and portable GCP defaults
+Renders a self-contained HTML page (strict CSP / `about:srcdoc` safe, zero external
+CDN scripts) with:
+  - Top navigation bar with sidebar toggle, source status, governance health indicator,
+    `popover="auto"` Connect menu, `+ New skill`, theme toggle, and identity badge
+  - Collapsible catalog sidebar with search and expandable filter controls
+  - Native `<dialog>` modals for connecting sources, publishing to Google Cloud,
+    creating/deleting skills, assigning governance owners, and binding MCP tools
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ _HTML_SHELL = r"""<!DOCTYPE html>
   <style>__PORTAL_CSS__</style>
 </head>
 <body>
-  <!-- Single-Row Google Top Bar (56px) -->
+  <!-- Top Navigation Bar -->
   <header class="topbar">
     <div class="topbar-left">
       <button type="button" class="icon-btn" id="btn-toggle-sidebar" aria-label="Toggle skill catalog sidebar" title="Toggle sidebar">

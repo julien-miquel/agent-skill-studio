@@ -114,7 +114,7 @@ class AgentSkillStudioTest(unittest.TestCase):
         kinds = [n["kind"] for n in wf["nodes"]]
         self.assertEqual(kinds, ["trigger", "guardrail", "hitl"])
 
-    def test_zero_cdn_google_ui_popovers_and_valid_js_syntax(self) -> None:
+    def test_zero_cdn_portal_ui_popovers_and_valid_js_syntax(self) -> None:
         catalog = app.load_skills_from_directory(REPO_ROOT / "examples")
         rendered = app.render_portal_html(
             catalog,
@@ -125,12 +125,12 @@ class AgentSkillStudioTest(unittest.TestCase):
         self.assertIn('<html lang="en">', rendered)
         self.assertNotIn("<script src=", rendered.lower())
         self.assertNotIn("https://cdn.", rendered.lower())
-        self.assertNotIn("sobi-1", rendered)
+        self.assertIn('"project": ""', rendered)
         self.assertIn("Agent Registry", rendered)
         self.assertIn("Connect Skill Sources", rendered)
         self.assertIn("alice@example.com", rendered)
 
-        # Modern Web Guidance & Google Material 3 compliance checks
+        # Theme, accessibility, popover, dialog, and client-side engine checks
         self.assertIn('<meta name="color-scheme" content="light dark">', rendered)
         self.assertIn("overscroll-behavior: contain", rendered)
         self.assertIn("overflow: hidden;", rendered)
