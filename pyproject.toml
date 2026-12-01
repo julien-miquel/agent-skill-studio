@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-skill-studio"
+version = "1.0.0"
+description = "Visual Acyclic DAG Editor, Dry-Run Simulator, and Governance Workbench for agentskills.io & Google Cloud Agent Registry"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+keywords = [
+    "agentskills",
+    "agent-registry",
+    "gemini-enterprise",
+    "dag-editor",
+    "skill-sprawl",
+    "google-cloud",
+    "mcp",
+]
+dependencies = [
+    "PyYAML>=6.0.2",
+    "google-auth>=2.38.0",
+    "requests>=2.32.3",
+]
+
+[project.urls]
+Homepage = "https://github.com/julien-miquel/agent-skill-studio"
+Repository = "https://github.com/julien-miquel/agent-skill-studio"
+Issues = "https://github.com/julien-miquel/agent-skill-studio/issues"
+
+[project.scripts]
+skill-studio = "app.app:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

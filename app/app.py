@@ -1,0 +1,2067 @@
+#!/usr/bin/env python3
+"""Agent Skill Studio — Visual Acyclic DAG Editor, Simulator & Governance Workbench.
+
+An open `agentskills.io` (`SKILL.md` + `.zip`) & Google Cloud Agent Registry studio supporting:
+  1. Multi-Source Runtime Connectors:
+       - Google Cloud Agent Registry (`agentregistry.googleapis.com/v1alpha`)
+       - Gemini Enterprise & Google Cloud Skills Store (`discoveryengine` & `cloud.google.com`)
+       - Local Workspace folders & `dist/*.zip` bundles (Read & Write)
+       - Direct Upload / Drag-and-Drop (`.zip`, `SKILL.md`, multi-file folder) & GitHub / HTTPS URLs
+  2. Zero-CDN inline SVG interactive Acyclic DAG flowchart rendering (CSP `about:srcdoc` safe),
+     Kahn topological wave validation, interactive Dry-Run simulator, and live Mermaid compiler.
+  3. Full Visual DAG Studio (Fan-Out / Fan-In, Conditions, HITL Gates, Guardrails, Sub-Skills)
+     with lossless round-trip `SKILL.md` compilation and compliant `.zip` bundle export.
+  4. 4-Pillar Skill Sprawl & Governance Center, Prompt Routing Stress-Test Simulator,
+     Cloud Run IAP awareness (`X-Goog-Authenticated-User-Email`), and Google Material 3 Light/Dark UI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import pathlib
+import re
+import sys
+import threading
+import urllib.parse
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+_APP_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+from connectors import (  # noqa: E402
+    CATEGORY_LABELS,
+    classify_skill_category,
+    discover_gcp_sources,
+    fetch_agent_registry_catalog,
+    fetch_gemini_engine_attached_skills,
+    import_skills_from_url,
+    ingest_uploaded_payload,
+    publish_skill_to_gcp,
+)
+from dag_engine import (  # noqa: E402
+    KEBAB_RE,
+    VALID_NODE_KINDS,
+    build_skill_zip_bytes,
+    delete_skill_from_directory,
+    parse_dag_step_annotation,
+    save_skill_to_directory,
+    serialize_workflow_to_skill_md,
+    validate_dag_acyclic,
+)
+from portal_ui import render_portal_html as _render_portal_ui_html  # noqa: E402
+from sprawl_engine import (  # noqa: E402
+    analyze_catalog_sprawl,
+    compute_content_sha256,
+    get_sprawl_demo_pack_specs,
+    remediate_skill_markdown,
+    render_sprawl_report_markdown,
+    simulate_prompt_routing,
+)
+
+try:
+    import yaml as _yaml  # type: ignore
+except ImportError:  # pragma: no cover - stdlib fallback when PyYAML is absent
+    _yaml = None
+
+GUARDRAIL_RE = re.compile(
+    r"\b("
+    r"n['’]utilise\s+jamais|n['’]appelle\s+jamais|n['’]expose\s+jamais|"
+    r"n['’]écris\s+jamais|strictement\s+interdit|ne\s+jamais|"
+    r"do\s+not\b|don['’]t\b|never\b|strictly\s+prohibited|forbidden"
+    r")\b",
+    re.IGNORECASE,
+)
+
+STOP_RE = re.compile(
+    r"(?:\*\*STOP\*\*|\bSTOP\s+and\b|\babort\b|\bhalt\b|\binterrompre\s+immédiatement\b|\barrêter\s+le\s+flux\b)",
+    re.IGNORECASE,
+)
+
+HITL_RE = re.compile(
+    r"\b("
+    r"human-in-the-loop|hitl|validation\s+humaine|confirmation\s+humaine|"
+    r"confirmation\s+explicite|manual\s+\w*\s*confirmation|pause\s+for\s+.*approval|"
+    r"require[sd]?\s+.*approval|souhaitez-vous\s+que\s+j['’]applique"
+    r")\b",
+    re.IGNORECASE,
+)
+
+SCRIPT_CMD_RE = re.compile(r"\b(?:python3?|bash|sh)\s+scripts/[\w./-]+")
+
+BACKTICK_CALL_RE = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_]{2,80})(?:\([^`\n]*\))?`")
+
+EXCLUDED_IDENTIFIERS = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "none",
+        "closing_period",
+        "entity_scope",
+        "critical_variance",
+        "within_tolerance",
+        "read_only",
+        "skill_source",
+        "gcp_project",
+        "gcp_location",
+        "app_builder_agent",
+        "audit_flags",
+    }
+)
+
+TOOL_PREFIXES = (
+    "bigquery_",
+    "create_connected_sheet",
+    "update_connected_sheet",
+    "gmail_",
+    "drive_",
+    "sap_",
+    "custom_mcp_",
+    "build_custom_dashboard",
+    "transfer_to_agent",
+    "run_skill_script",
+    "load_skill_resource",
+    "execute_sql",
+    "simulate_",
+    "get_",
+    "list_",
+    "search_",
+    "create_",
+    "update_",
+    "dispatch_",
+    "render_",
+    "match_",
+    "screen_",
+    "audit_",
+    "prepare_",
+    "apply_",
+    "validate_",
+    "generate_",
+    "compute_",
+    "fetch_",
+    "query_",
+    "check_",
+    "onboard_",
+    "trigger_",
+    "run_",
+    "allocate_",
+    "launch_",
+    "publish_",
+    "sync_",
+    "analyze_",
+    "recommend_",
+    "export_",
+)
+
+SUBSKILL_RE = re.compile(
+    r"(?:(?<![a-zA-Z0-9_.-])@([a-z0-9][a-z0-9-]{1,63})(?![a-zA-Z0-9_/-])|"
+    r"\b([a-z0-9][a-z0-9-]{1,63})/SKILL\.md\b|"
+    r"`(1p-skill-[a-z0-9<>_-]+)`|"
+    r"(?:[Ss]kill|→|->)\s*`([a-z0-9]+(?:-[a-z0-9]+){2,})`)"
+)
+
+NON_SUBSKILL_AT_TOKENS = frozenset(
+    {
+        # CSS at-rules & Tailwind directives
+        "media",
+        "keyframes",
+        "layer",
+        "supports",
+        "property",
+        "starting-style",
+        "import",
+        "font-face",
+        "container",
+        "scope",
+        "page",
+        "charset",
+        "namespace",
+        "counter-style",
+        "font-palette-values",
+        "position-try",
+        "view-transition",
+        "custom-media",
+        "tailwind",
+        "apply",
+        "theme",
+        "utility",
+        "variant",
+        "plugin",
+        "source",
+        "config",
+        "reference",
+        # JSDoc / TypeScript / Python / Java / Swift lowercase compiler attributes & placeholders
+        "param",
+        "params",
+        "returns",
+        "return",
+        "deprecated",
+        "override",
+        "example",
+        "examples",
+        "todo",
+        "fixme",
+        "type",
+        "typedef",
+        "template",
+        "throws",
+        "see",
+        "link",
+        "since",
+        "author",
+        "version",
+        "default",
+        "readonly",
+        "internal",
+        "public",
+        "private",
+        "protected",
+        "staticmethod",
+        "classmethod",
+        "dataclass",
+        "abstractmethod",
+        "available",
+        "unchecked",
+        "inline",
+        "concurrent",
+        "specialized",
+        "escaping",
+        "autoclosure",
+        "discardableresult",
+        "objc",
+        "nonobjc",
+        "frozen",
+        "inlinable",
+        "usablefrominline",
+        "preconcurrency",
+        "unknown",
+        "main",
+        "implementation",
+        "diagnose",
+        "argument",
+        "foo",
+        "bar",
+        "baz",
+        "click",
+        "skill",
+        "user",
+        "team",
+        "here",
+        "channel",
+        "everyone",
+        "all",
+    }
+)
+
+PURE_PROHIBITION_START_RE = re.compile(
+    r"^(?:⚠️\s*)?(?:"
+    r"n['’][a-zàâçéèêëîïôûùüÿñæœ]+\s+jamais|"
+    r"ne\s+jamais|"
+    r"il\s+est\s+(?:strictement\s+)?interdit|"
+    r"do\s+not\b|don['’]t\b|never\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _fallback_yaml_parse(block: str) -> dict[str, Any]:
+    """Minimal stdlib YAML frontmatter parser used when PyYAML is absent or encounters unquoted colons."""
+    result: dict[str, Any] = {}
+    lines = block.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
+            continue
+        m = re.match(r"^([a-zA-Z0-9_-]+):\s*(.*)$", line)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val in ("", ">", "|"):
+            collected_list: list[str] = []
+            collected_dict: dict[str, Any] = {}
+            is_dict = False
+            i += 1
+            while i < len(lines) and (lines[i].startswith("  ") or not lines[i].strip()):
+                raw_sub = lines[i]
+                s = raw_sub.strip()
+                if not s:
+                    i += 1
+                    continue
+                if s.startswith("- "):
+                    collected_list.append(s[2:].strip().strip("\"'"))
+                    i += 1
+                elif val == "" and re.match(r"^  ([a-zA-Z0-9_-]+):\s*(.*)$", raw_sub):
+                    is_dict = True
+                    sm = re.match(r"^  ([a-zA-Z0-9_-]+):\s*(.*)$", raw_sub)
+                    assert sm is not None
+                    sk, sv = sm.group(1), sm.group(2).strip()
+                    if sv == "":
+                        sub_items: list[str] = []
+                        i += 1
+                        while i < len(lines) and (lines[i].startswith("    ") or not lines[i].strip()):
+                            ss = lines[i].strip()
+                            if ss.startswith("- "):
+                                sub_items.append(ss[2:].strip().strip("\"'"))
+                            elif ss:
+                                sub_items.append(ss.strip("\"'"))
+                            i += 1
+                        collected_dict[sk] = sub_items
+                    else:
+                        collected_dict[sk] = sv.strip("\"'")
+                        i += 1
+                else:
+                    collected_list.append(s)
+                    i += 1
+            if val in (">", "|"):
+                result[key] = " ".join(collected_list).strip()
+            elif is_dict:
+                result[key] = collected_dict
+            else:
+                result[key] = collected_list
+            continue
+        result[key] = val.strip("\"'")
+        i += 1
+    return result
+
+
+def parse_frontmatter(raw: str) -> tuple[dict[str, Any], str, bool]:
+    """Returns (frontmatter_dict, markdown_body, has_valid_frontmatter)."""
+    match = re.match(r"^---\r?\n([\s\S]*?)\r?\n---\r?\n?", raw)
+    if not match:
+        return {}, raw, False
+    fm_text = match.group(1)
+    body = raw[match.end() :].strip()
+    if _yaml is not None:
+        try:
+            parsed = _yaml.safe_load(fm_text)
+            if isinstance(parsed, dict):
+                return parsed, body, True
+            return {}, body, False
+        except Exception:
+            fallback = _fallback_yaml_parse(fm_text)
+            if fallback.get("name"):
+                fallback["_yaml_unquoted_warning"] = True
+                return fallback, body, True
+            return {}, body, False
+    return _fallback_yaml_parse(fm_text), body, True
+
+
+def sanitize_label(text: str, max_len: int = 132) -> str:
+    # `<` and `>` are kept so comparison thresholds stay readable; the SVG renderer escapes them
+    # and the Mermaid exporter encodes `<` (see `_render_mermaid_source`).
+    cleaned = re.sub(r"[`*#\[\]{}\"|]", "", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cut = cleaned[: max_len - 1].rstrip()
+        if " " in cut[max_len // 2 :]:
+            cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:")
+        return cut + "…"
+    return cleaned or "Step"
+
+
+def extract_tools_and_subskills(text: str, declared_tools: set[str]) -> tuple[list[str], list[str]]:
+    tools: list[str] = []
+    for sm in SCRIPT_CMD_RE.finditer(text):
+        val = sm.group(0)
+        if val not in tools:
+            tools.append(val)
+
+    for bm in BACKTICK_CALL_RE.finditer(text):
+        cand = bm.group(1)
+        low = cand.lower()
+        if low in EXCLUDED_IDENTIFIERS or low == "load_skill":
+            continue
+        if cand in declared_tools or low.startswith(TOOL_PREFIXES) or "__" in low:
+            if cand not in tools:
+                tools.append(cand)
+
+    for dt in sorted(declared_tools):
+        if re.search(rf"\b{re.escape(dt)}\b", text) and dt not in tools:
+            tools.append(dt)
+
+    subskills: list[str] = []
+    for m in SUBSKILL_RE.finditer(text):
+        at_token = m.group(1)
+        if at_token and at_token.lower() in NON_SUBSKILL_AT_TOKENS:
+            continue
+        target = (at_token or m.group(2) or m.group(3) or m.group(4) or "").lower()
+        if target and target not in subskills:
+            subskills.append(target)
+
+    return tools, subskills
+
+
+def classify_step(text: str, declared_tools: set[str]) -> tuple[str, list[str], list[str]]:
+    """Classifies a step into guardrail | stop | hitl | subskill | tool | step."""
+    plain = re.sub(r"[*_`]+", "", text).strip()
+    tools, subskills = extract_tools_and_subskills(text, declared_tools)
+    if PURE_PROHIBITION_START_RE.search(plain):
+        return "guardrail", [], subskills
+    if STOP_RE.search(text) or STOP_RE.search(plain):
+        return "stop", tools, subskills
+    if GUARDRAIL_RE.search(plain) and not tools and not subskills:
+        return "guardrail", [], subskills
+    if HITL_RE.search(plain) and not GUARDRAIL_RE.search(plain):
+        return "hitl", tools, subskills
+    if subskills and not tools:
+        return "subskill", tools, subskills
+    if tools:
+        return "tool", tools, subskills
+    if subskills:
+        return "subskill", tools, subskills
+    if GUARDRAIL_RE.search(plain):
+        return "guardrail", tools, subskills
+    return "step", tools, subskills
+
+
+def compile_skill_workflow(meta: dict[str, Any], body: str) -> dict[str, Any]:
+    """Compiles SKILL.md Markdown body into a structured Acyclic DAG + Mermaid source.
+
+    Supports both:
+      - Standard sequential / IF-ELSE Markdown workflows (100% backward compatible, EN & FR).
+      - Explicit DAG annotations `**[ID]** (type: ... | after: P1, P2 [YES] | output: var | join: all)`
+        supporting arbitrary fan-out, fan-in convergence, skip-edges, and cycle auditing.
+    """
+    declared_tools: set[str] = set()
+    if isinstance(meta.get("allowed-tools"), list):
+        declared_tools.update(str(x) for x in meta["allowed-tools"])
+    elif isinstance(meta.get("allowed-tools"), str):
+        declared_tools.update(meta["allowed-tools"].split())
+    md_block = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+    if isinstance(md_block.get("adk_additional_tools"), list):
+        declared_tools.update(str(x) for x in md_block["adk_additional_tools"])
+
+    sections: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for line in body.splitlines():
+        h2 = re.match(r"^##\s+(.+)", line)
+        if h2:
+            if cur:
+                sections.append(cur)
+            cur = {"title": h2.group(1).strip(), "lines": []}
+        elif cur is not None:
+            cur["lines"].append(line)
+        else:
+            if line.strip() and not line.startswith("# ") and not line.strip().startswith("<!--"):
+                cur = {"title": "Overview", "lines": [line]}
+    if cur:
+        sections.append(cur)
+
+    skill_name = str(meta.get("name", "skill"))
+    trig_type = str(md_block.get("trigger_type") or "manual")
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "TRIG",
+            "kind": "trigger",
+            "phase": "Trigger",
+            "label": f"/{skill_name}",
+            "detail": str(meta.get("description", "")),
+            "tools": [],
+            "subskills": [],
+            "trigger_type": trig_type,
+        }
+    ]
+    edges: list[dict[str, str]] = []
+    deferred_edges: list[dict[str, str]] = []
+    used_ids: set[str] = {"TRIG"}
+    prev_ids = ["TRIG"]
+    seq = 0
+    all_tools: set[str] = set(declared_tools)
+    all_subskills: set[str] = set()
+    stats: dict[str, Any] = {
+        "phases": len(sections),
+        "steps": 0,
+        "tools": 0,
+        "branches": 0,
+        "hitl_gates": 0,
+        "guardrails": 0,
+        "parallel_nodes": 0,
+        "merge_nodes": 0,
+    }
+
+    def next_id(prefix: str = "S") -> str:
+        nonlocal seq
+        while True:
+            seq += 1
+            cand = f"{prefix}{seq}"
+            if cand not in used_ids:
+                used_ids.add(cand)
+                return cand
+
+    def bump_kind_stat(kind: str) -> None:
+        if kind == "tool":
+            stats["tools"] += 1
+        elif kind == "branch":
+            stats["branches"] += 1
+        elif kind == "hitl":
+            stats["hitl_gates"] += 1
+        elif kind == "guardrail":
+            stats["guardrails"] += 1
+        elif kind == "parallel":
+            stats["parallel_nodes"] += 1
+        elif kind == "merge":
+            stats["merge_nodes"] += 1
+
+    if_pattern = re.compile(r"^[-*]\s+(?:\*\*(?:IF|SI)\*\*|(?:If|Si))\s+(.+?)\s*:?\s*$", re.IGNORECASE)
+    else_pattern = re.compile(
+        r"^[-*]\s+\*\*(?:ELSE|SINON)\*\*\s*:?\s*$|^[-*]\s+(?:Else|Sinon)\s*:?\s*$",
+        re.IGNORECASE,
+    )
+
+    for sec in sections:
+        phase_title = sec["title"]
+        lines = sec["lines"]
+        i = 0
+        in_code = False
+        section_added = False
+
+        while i < len(lines):
+            raw_line = lines[i]
+            stripped = raw_line.strip()
+            if stripped.startswith("```"):
+                in_code = not in_code
+                i += 1
+                continue
+            if in_code or not stripped or stripped.startswith("<!--"):
+                i += 1
+                continue
+
+            # Blockquote guardrail / note
+            if stripped.startswith(">"):
+                quote_txt = stripped.lstrip("> ").strip()
+                nid = next_id("G")
+                kind, tf, sf = classify_step(quote_txt, declared_tools)
+                all_tools.update(tf)
+                all_subskills.update(sf)
+                stats["steps"] += 1
+                bump_kind_stat(kind)
+                nodes.append(
+                    {
+                        "id": nid,
+                        "kind": kind,
+                        "phase": phase_title,
+                        "label": sanitize_label(quote_txt),
+                        "detail": quote_txt,
+                        "tools": tf,
+                        "subskills": sf,
+                    }
+                )
+                for pid in prev_ids:
+                    edges.append({"from": pid, "to": nid, "label": ""})
+                prev_ids = [nid]
+                section_added = True
+                i += 1
+                continue
+
+            # Explicit IF / ELSE or Si / Sinon block
+            m_if = if_pattern.match(stripped)
+            if m_if:
+                cond_id = next_id("COND")
+                stats["branches"] += 1
+                cond_raw = m_if.group(1).strip()
+                nodes.append(
+                    {
+                        "id": cond_id,
+                        "kind": "branch",
+                        "phase": phase_title,
+                        "label": f"IF {sanitize_label(cond_raw, 108)} ?",
+                        "detail": cond_raw,
+                        "tools": [],
+                        "subskills": [],
+                    }
+                )
+                for pid in prev_ids:
+                    edges.append({"from": pid, "to": cond_id, "label": ""})
+
+                i += 1
+                yes_items: list[str] = []
+                while i < len(lines):
+                    nxt = lines[i]
+                    if else_pattern.match(nxt.strip()):
+                        break
+                    if nxt.strip() and not nxt.startswith("  "):
+                        break
+                    m_sub = re.match(r"^\s+(?:\d+\.|[-*])\s+(.+)", nxt)
+                    if m_sub:
+                        yes_items.append(m_sub.group(1).strip())
+                    i += 1
+
+                no_items: list[str] = []
+                if i < len(lines) and else_pattern.match(lines[i].strip()):
+                    i += 1
+                    while i < len(lines):
+                        nxt = lines[i]
+                        if nxt.strip() and not nxt.startswith("  "):
+                            break
+                        m_sub = re.match(r"^\s+(?:\d+\.|[-*])\s+(.+)", nxt)
+                        if m_sub:
+                            no_items.append(m_sub.group(1).strip())
+                        i += 1
+
+                tails: list[str] = []
+                for branch_lbl, items in (("YES", yes_items), ("ELSE", no_items)):
+                    parent = cond_id
+                    first = True
+                    for item in items:
+                        bid = next_id("B")
+                        kind, tf, sf = classify_step(item, declared_tools)
+                        all_tools.update(tf)
+                        all_subskills.update(sf)
+                        stats["steps"] += 1
+                        bump_kind_stat(kind)
+                        nodes.append(
+                            {
+                                "id": bid,
+                                "kind": kind,
+                                "phase": phase_title,
+                                "label": sanitize_label(item),
+                                "detail": item,
+                                "tools": tf,
+                                "subskills": sf,
+                                "branch": branch_lbl,
+                            }
+                        )
+                        edges.append({"from": parent, "to": bid, "label": branch_lbl if first else ""})
+                        first = False
+                        parent = bid
+                    if items:
+                        tails.append(parent)
+                if not no_items:
+                    tails.append(cond_id)
+                prev_ids = tails or [cond_id]
+                section_added = True
+                continue
+
+            # Standard numbered / bulleted step (supports BOTH plain steps AND explicit DAG annotations!)
+            m_step = re.match(r"^(?:\d+\.|[-*])\s+(.+)", stripped)
+            if m_step:
+                step_txt = m_step.group(1).strip()
+                dag_ann = parse_dag_step_annotation(step_txt)
+                j = i + 1
+                sub_lines: list[str] = []
+                while j < len(lines) and (
+                    lines[j].startswith("   ")
+                    or lines[j].startswith("\t")
+                    or (dag_ann is not None and lines[j].startswith("  ") and not re.match(r"^\s*[-*]\s+\*\*\[", lines[j]))
+                    or lines[j].strip().startswith("```")
+                    or (sub_lines and sub_lines[-1].startswith("```") and not lines[j].strip().startswith("```"))
+                ):
+                    sub_lines.append(lines[j].strip())
+                    j += 1
+
+                if dag_ann is not None:
+                    nid = dag_ann["id"]
+                    if nid in used_ids:
+                        nid = next_id(nid)
+                    else:
+                        used_ids.add(nid)
+                    body_head = dag_ann["text"]
+                    full_step = (body_head + "\n" + "\n".join(sub_lines)).strip()
+                    inferred_kind, tf, sf = classify_step(full_step, declared_tools)
+                    kind = dag_ann["kind"] or inferred_kind
+                    if kind not in VALID_NODE_KINDS or kind == "trigger":
+                        kind = inferred_kind
+                    all_tools.update(tf)
+                    all_subskills.update(sf)
+                    stats["steps"] += 1
+                    bump_kind_stat(kind)
+
+                    node_obj: dict[str, Any] = {
+                        "id": nid,
+                        "kind": kind,
+                        "phase": phase_title,
+                        "label": sanitize_label(body_head),
+                        "detail": full_step,
+                        "tools": tf,
+                        "subskills": sf,
+                    }
+                    if dag_ann["output_var"]:
+                        node_obj["output_var"] = dag_ann["output_var"]
+                    if dag_ann["join_policy"]:
+                        node_obj["join_policy"] = dag_ann["join_policy"]
+                    elif kind == "merge":
+                        node_obj["join_policy"] = "all"
+
+                    if dag_ann["has_deps_clause"]:
+                        if len(dag_ann["deps"]) == 1 and dag_ann["deps"][0][1].upper() in ("YES", "ELSE", "OUI", "SINON"):
+                            node_obj["branch"] = dag_ann["deps"][0][1].upper()
+                        for parent_id, edge_lbl in dag_ann["deps"]:
+                            deferred_edges.append({"from": parent_id, "to": nid, "label": edge_lbl})
+                    else:
+                        for pid in prev_ids:
+                            edges.append({"from": pid, "to": nid, "label": ""})
+
+                    nodes.append(node_obj)
+                    prev_ids = [nid]
+                else:
+                    full_step = (step_txt + "\n" + "\n".join(sub_lines)).strip()
+                    nid = next_id("S")
+                    kind, tf, sf = classify_step(full_step, declared_tools)
+                    all_tools.update(tf)
+                    all_subskills.update(sf)
+                    stats["steps"] += 1
+                    bump_kind_stat(kind)
+                    nodes.append(
+                        {
+                            "id": nid,
+                            "kind": kind,
+                            "phase": phase_title,
+                            "label": sanitize_label(step_txt),
+                            "detail": full_step,
+                            "tools": tf,
+                            "subskills": sf,
+                        }
+                    )
+                    for pid in prev_ids:
+                        edges.append({"from": pid, "to": nid, "label": ""})
+                    prev_ids = [nid]
+
+                section_added = True
+                i = j
+                continue
+
+            i += 1
+
+        if not section_added:
+            prose = " ".join(
+                x.strip() for x in lines if x.strip() and not x.strip().startswith("#") and not x.strip().startswith("<!--")
+            )
+            if len(prose) > 12:
+                nid = next_id("S")
+                kind, tf, sf = classify_step(prose, declared_tools)
+                all_tools.update(tf)
+                all_subskills.update(sf)
+                stats["steps"] += 1
+                bump_kind_stat(kind)
+                nodes.append(
+                    {
+                        "id": nid,
+                        "kind": kind,
+                        "phase": phase_title,
+                        "label": sanitize_label(f"{phase_title}: {prose}"),
+                        "detail": prose,
+                        "tools": tf,
+                        "subskills": sf,
+                    }
+                )
+                for pid in prev_ids:
+                    edges.append({"from": pid, "to": nid, "label": ""})
+                prev_ids = [nid]
+
+    # Exclude declared DAG output variables from heuristic backtick tool detection
+    output_var_names = {str(n.get("output_var", "")).lower() for n in nodes if n.get("output_var")}
+    if output_var_names:
+        for n in nodes:
+            if n.get("tools"):
+                n["tools"] = [t for t in n["tools"] if t.lower() not in output_var_names or t in declared_tools]
+        all_tools = {t for t in all_tools if t.lower() not in output_var_names or t in declared_tools}
+
+    # Merge explicit deferred DAG edges (allows forward references & captures hand-authored cycles)
+    seen_e = {(e["from"], e["to"], e["label"]) for e in edges}
+    for de in deferred_edges:
+        k = (de["from"], de["to"], de["label"])
+        if k not in seen_e:
+            seen_e.add(k)
+            edges.append(de)
+
+    dag_info = validate_dag_acyclic(nodes, edges)
+    stats["waves"] = dag_info["max_depth"]
+    stats["max_parallelism"] = dag_info["max_parallelism"]
+    stats["edges"] = dag_info["edge_count"]
+    stats["is_acyclic"] = dag_info["is_acyclic"]
+
+    mermaid = _render_mermaid_source(nodes, edges)
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "dag": dag_info,
+        "mermaid": mermaid,
+        "tools": sorted(all_tools),
+        "subskills": sorted(all_subskills),
+        "stats": stats,
+    }
+
+
+def _render_mermaid_source(nodes: list[dict[str, Any]], edges: list[dict[str, str]]) -> str:
+    lines = ["flowchart TD"]
+    icons = {
+        "trigger": "⚡",
+        "tool": "🔧",
+        "subskill": "🧩",
+        "branch": "🔀",
+        "parallel": "⚡",
+        "merge": "🔗",
+        "hitl": "👤",
+        "guardrail": "🛡️",
+        "stop": "🛑",
+        "step": "•",
+    }
+    for n in nodes:
+        nid = str(n.get("id", "N"))
+        kind = str(n.get("kind", "step"))
+        # Mermaid renders labels as HTML: encode `<` with its entity code so it can never open a tag.
+        lbl = sanitize_label(str(n.get("label") or nid), 64).replace("<", "#lt;")
+        icon = icons.get(kind, "•")
+        if kind == "trigger":
+            lines.append(f'    {nid}(["{icon} {lbl}"]):::trigger')
+        elif kind == "branch":
+            lines.append(f'    {nid}{{"{icon} {lbl}"}}:::branch')
+        elif kind == "parallel":
+            lines.append(f'    {nid}{{{{"{icon} {lbl}"}}}}:::parallel')
+        elif kind == "merge":
+            lines.append(f'    {nid}(("{icon} {lbl}")):::merge')
+        elif kind == "subskill":
+            lines.append(f'    {nid}[["{icon} {lbl}"]]:::subskill')
+        elif kind in ("hitl", "stop", "tool", "guardrail"):
+            lines.append(f'    {nid}["{icon} {lbl}"]:::{kind}')
+        else:
+            lines.append(f'    {nid}["{lbl}"]')
+
+    for e in edges:
+        src = str(e.get("from", ""))
+        dst = str(e.get("to", ""))
+        elbl = str(e.get("label") or "")
+        if not src or not dst:
+            continue
+        if elbl:
+            lines.append(f'    {src} -->|"{elbl}"| {dst}')
+        else:
+            lines.append(f'    {src} --> {dst}')
+
+    lines.extend(
+        [
+            "    classDef trigger fill:#1a73e8,stroke:#1557b0,color:#ffffff,stroke-width:2px;",
+            "    classDef tool fill:#e6f4ea,stroke:#1e8e3e,color:#0d652d,stroke-width:2px;",
+            "    classDef subskill fill:#f3e8fd,stroke:#9334e6,color:#681da8,stroke-width:2px;",
+            "    classDef branch fill:#fef7e0,stroke:#f9ab00,color:#b06000,stroke-width:2px;",
+            "    classDef parallel fill:#e0f2fe,stroke:#0284c7,color:#075985,stroke-width:2px;",
+            "    classDef merge fill:#eef2ff,stroke:#4f46e5,color:#3730a3,stroke-width:2px;",
+            "    classDef hitl fill:#fef7e0,stroke:#e37400,color:#b06000,stroke-width:2px;",
+            "    classDef guardrail fill:#f1f5f9,stroke:#475569,color:#1e293b,stroke-dasharray: 4 2;",
+            "    classDef stop fill:#fce8e6,stroke:#d93025,color:#a50e0e,stroke-width:2px;",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def validate_agent_registry_compliance(
+    folder_name: str,
+    skill_filename: str,
+    raw_md: str,
+    meta: dict[str, Any],
+    has_fm: bool,
+    total_bytes: int,
+    max_file_bytes: int,
+    max_depth: int,
+    zip_bytes: int | None = None,
+    workflow: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Validates against `agentskills.io`, Google Cloud Agent Registry (`skill.proto`), and DAG acyclicity."""
+    checks: list[dict[str, str]] = []
+
+    if skill_filename == "SKILL.md":
+        checks.append({"status": "PASS", "rule": "Root file named `SKILL.md` (exact case)"})
+    else:
+        checks.append(
+            {
+                "status": "WARN",
+                "rule": f"File named `{skill_filename}` instead of `SKILL.md` (Agent Registry requires `SKILL.md`)",
+            }
+        )
+
+    if not has_fm:
+        checks.append({"status": "FAIL", "rule": "Missing or invalid YAML `---` frontmatter"})
+        return checks
+
+    if meta.get("_yaml_unquoted_warning"):
+        checks.append(
+            {
+                "status": "WARN",
+                "rule": 'Frontmatter contains unquoted `:` in `description` — wrap value in `"..."` for strict YAML',
+            }
+        )
+
+    name = str(meta.get("name", ""))
+    desc = str(meta.get("description", ""))
+
+    if name and 1 <= len(name) <= 64 and KEBAB_RE.match(name) and name == folder_name:
+        checks.append({"status": "PASS", "rule": f"Valid `name` identifier (`{name}`, kebab-case <= 64)"})
+    else:
+        checks.append(
+            {
+                "status": "FAIL",
+                "rule": f"Invalid `name` identifier (`{name}` vs folder `{folder_name}`, kebab-case <= 64 required)",
+            }
+        )
+
+    if 1 <= len(desc) <= 1024:
+        checks.append({"status": "PASS", "rule": f"Compliant `description` field ({len(desc)} / 1024 chars)"})
+    else:
+        checks.append({"status": "FAIL", "rule": f"`description` out of bounds ({len(desc)} / 1024 chars)"})
+
+    if workflow is not None:
+        dag = workflow.get("dag") or validate_dag_acyclic(workflow.get("nodes", []), workflow.get("edges", []))
+        if not dag["is_acyclic"]:
+            cyc_txt = " → ".join(dag["cycles"][0]) if dag["cycles"] else "cycle detected"
+            checks.append({"status": "FAIL", "rule": f"Cyclic DAG graph prohibited: {cyc_txt}"})
+        elif dag.get("dangling_edges"):
+            checks.append(
+                {
+                    "status": "WARN",
+                    "rule": f"Acyclic DAG graph but {len(dag['dangling_edges'])} edge(s) reference a missing node",
+                }
+            )
+        elif dag.get("orphans"):
+            checks.append(
+                {
+                    "status": "WARN",
+                    "rule": f"Acyclic DAG ({dag['max_depth']} waves) with {len(dag['orphans'])} unreachable node(s): {', '.join(dag['orphans'])}",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "status": "PASS",
+                    "rule": (
+                        f"Valid Acyclic DAG ({dag['max_depth']} wave(s), "
+                        f"max parallelism ×{dag['max_parallelism']}, {len(dag['fan_in_nodes'])} fan-in merge(s))"
+                    ),
+                }
+            )
+
+    if len(raw_md) <= 500_000 and max_file_bytes <= 1_048_576 and total_bytes <= 10_485_760 and max_depth <= 8:
+        zip_note = f", .zip archive = {zip_bytes} bytes <= 500 KB" if zip_bytes is not None else ""
+        if zip_bytes is not None and zip_bytes > 512_000:
+            checks.append({"status": "FAIL", "rule": f"`.zip` archive exceeds limit ({zip_bytes} > 512,000 bytes)"})
+        else:
+            checks.append(
+                {
+                    "status": "PASS",
+                    "rule": f"Agent Registry quotas met ({total_bytes} bytes uncompressed <= 10 MB{zip_note})",
+                }
+            )
+    else:
+        checks.append({"status": "FAIL", "rule": "Exceeded Agent Registry bundle size or folder depth limits"})
+
+    return checks
+
+
+def _build_skill_record(
+    slug: str,
+    urn: str,
+    scan_state: str,
+    skill_filename: str,
+    raw: str,
+    files_inv: list[dict[str, Any]],
+    total_b: int,
+    max_b: int,
+    max_depth: int,
+    zip_bytes: int | None = None,
+    extra_files: list[dict[str, str]] | None = None,
+    state: str = "STATE_ACTIVE",
+    display_name: str | None = None,
+    override_description: str | None = None,
+    source_type: str = "local",
+    source_label: str = "Local Workspace",
+) -> dict[str, Any]:
+    meta, body, has_fm = parse_frontmatter(raw)
+    wf = compile_skill_workflow(meta, body)
+    checks = validate_agent_registry_compliance(
+        slug,
+        skill_filename,
+        raw,
+        meta,
+        has_fm,
+        total_b,
+        max_b,
+        max_depth,
+        zip_bytes=zip_bytes,
+        workflow=wf,
+    )
+    md_block = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+    raw_allowed = meta.get("allowed-tools")
+    allowed_tools: list[str] = []
+    if isinstance(raw_allowed, list):
+        allowed_tools = [str(x) for x in raw_allowed if str(x).strip()]
+    elif isinstance(raw_allowed, str):
+        allowed_tools = [x for x in raw_allowed.split() if x.strip()]
+    if not allowed_tools and isinstance(md_block.get("adk_additional_tools"), list):
+        allowed_tools = [str(x) for x in md_block["adk_additional_tools"] if str(x).strip()]
+
+    resolved_name = display_name or str(meta.get("name") or slug)
+    resolved_desc = override_description if override_description is not None else str(meta.get("description") or "")
+    cat_key = classify_skill_category(slug, resolved_name, resolved_desc, wf.get("tools"))
+
+    return {
+        "id": slug,
+        "urn": urn,
+        "name": resolved_name,
+        "description": resolved_desc,
+        "license": str(meta.get("license") or "Apache-2.0"),
+        "state": state,
+        "scan_state": scan_state,
+        "source_type": source_type,
+        "source_label": source_label,
+        "sub_source": source_label,
+        "category": cat_key,
+        "category_label": CATEGORY_LABELS.get(cat_key, "General & Ops"),
+        "metadata": md_block,
+        "allowed_tools": allowed_tools,
+        "trigger_type": str(md_block.get("trigger_type") or "manual"),
+        "trigger_schedule": str(md_block.get("trigger_schedule") or ""),
+        "trigger_event": str(md_block.get("trigger_event") or ""),
+        "input_variables": md_block.get("input_variables") if isinstance(md_block.get("input_variables"), list) else [],
+        "files": files_inv,
+        "extra_files": extra_files or [],
+        "workflow": wf,
+        "compliance": checks,
+        "raw_markdown": body,
+        "full_skill_md": raw,
+        "content_sha256": compute_content_sha256(raw),
+    }
+
+
+def build_sprawl_demo_pack_skills() -> list[dict[str, Any]]:
+    """Compiles the 5-skill in-memory Sprawl Governance Stress-Test Sandbox."""
+    records: list[dict[str, Any]] = []
+    for spec in get_sprawl_demo_pack_specs():
+        raw_md = spec["raw_md"]
+        raw_bytes = raw_md.encode("utf-8")
+        slug = spec["slug"]
+        rec = _build_skill_record(
+            slug=slug,
+            urn=f"urn:skill:sandbox:{spec['source_type']}:{slug}",
+            scan_state="SPRAWL_SANDBOX",
+            skill_filename="SKILL.md",
+            raw=raw_md,
+            files_inv=[{"path": f"{slug}/SKILL.md", "size_bytes": len(raw_bytes)}],
+            total_b=len(raw_bytes),
+            max_b=len(raw_bytes),
+            max_depth=2,
+            extra_files=spec.get("extra_files") or [],
+            display_name=spec.get("name_override"),
+            source_type=spec["source_type"],
+            source_label=spec["source_label"],
+        )
+        rec["is_sprawl_sandbox"] = True
+        records.append(rec)
+    return records
+
+
+def _load_single_zip(zip_path: pathlib.Path, source_label: str = "Local Workspace") -> dict[str, Any] | None:
+    extra_files: list[dict[str, str]] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [zi for zi in zf.infolist() if not zi.is_dir() and "__MACOSX" not in zi.filename]
+        md_candidates = [zi for zi in infos if pathlib.PurePosixPath(zi.filename).name.lower() == "skill.md"]
+        if not md_candidates:
+            return None
+        md_info = sorted(md_candidates, key=lambda x: len(x.filename))[0]
+        raw = zf.read(md_info.filename).decode("utf-8")
+        files_inv = [{"path": zi.filename, "size_bytes": zi.file_size} for zi in infos]
+        total_b = sum(f["size_bytes"] for f in files_inv)
+        max_b = max((f["size_bytes"] for f in files_inv), default=0)
+        max_depth = max((len(pathlib.PurePosixPath(f["path"]).parts) for f in files_inv), default=1)
+        skill_filename = pathlib.PurePosixPath(md_info.filename).name
+        prefix = pathlib.PurePosixPath(md_info.filename).parent
+        for zi in infos:
+            if zi.filename == md_info.filename or zi.file_size > 100_000:
+                continue
+            try:
+                rel = pathlib.PurePosixPath(zi.filename).relative_to(prefix).as_posix() if str(prefix) != "." else zi.filename
+                extra_files.append({"path": rel, "content": zf.read(zi.filename).decode("utf-8")})
+            except Exception:
+                continue
+
+    slug = zip_path.stem
+    return _build_skill_record(
+        slug=slug,
+        urn=f"urn:skill:local:zip:private-{slug}",
+        scan_state="LOCAL_ZIP",
+        skill_filename=skill_filename,
+        raw=raw,
+        files_inv=files_inv,
+        total_b=total_b,
+        max_b=max_b,
+        max_depth=max_depth,
+        zip_bytes=zip_path.stat().st_size,
+        extra_files=extra_files,
+        source_type="local",
+        source_label=source_label,
+    )
+
+
+def load_skills_from_directory(
+    skills_dir: pathlib.Path,
+    source_label: str = "Local Workspace",
+) -> list[dict[str, Any]]:
+    """Loads `<skills_dir>/<skill>/SKILL.md` folders and standalone `.zip` bundles."""
+    catalog: list[dict[str, Any]] = []
+    if not skills_dir.exists():
+        return catalog
+
+    dist_dir = skills_dir / "dist"
+    seen_slugs: set[str] = set()
+
+    for entry in sorted(skills_dir.iterdir()):
+        if entry.name.startswith(".") or entry.name == "dist":
+            continue
+        if entry.is_dir():
+            skill_md = entry / "SKILL.md"
+            if not skill_md.exists():
+                alt = entry / "skill.md"
+                if alt.exists():
+                    skill_md = alt
+                else:
+                    continue
+            raw = skill_md.read_text(encoding="utf-8")
+            files_inv: list[dict[str, Any]] = []
+            extra_files: list[dict[str, str]] = []
+            total_b = 0
+            max_b = 0
+            max_depth = 1
+            for fp in sorted(entry.rglob("*")):
+                if fp.is_file() and "__pycache__" not in fp.parts:
+                    rel = fp.relative_to(entry)
+                    sz = fp.stat().st_size
+                    total_b += sz
+                    max_b = max(max_b, sz)
+                    max_depth = max(max_depth, len(rel.parts))
+                    rel_posix = rel.as_posix()
+                    files_inv.append({"path": rel_posix, "size_bytes": sz})
+                    if rel_posix.lower() != "skill.md" and sz <= 100_000:
+                        try:
+                            extra_files.append({"path": rel_posix, "content": fp.read_text(encoding="utf-8")})
+                        except UnicodeDecodeError:
+                            pass
+
+            paired_zip = dist_dir / f"{entry.name}.zip"
+            zip_sz = paired_zip.stat().st_size if paired_zip.is_file() else None
+            catalog.append(
+                _build_skill_record(
+                    slug=entry.name,
+                    urn=f"urn:skill:local:dir:private-{entry.name}",
+                    scan_state="PAIRED_ZIP" if zip_sz is not None else "LOCAL_DIR",
+                    skill_filename=skill_md.name,
+                    raw=raw,
+                    files_inv=files_inv,
+                    total_b=total_b,
+                    max_b=max_b,
+                    max_depth=max_depth,
+                    zip_bytes=zip_sz,
+                    extra_files=extra_files,
+                    source_type="local",
+                    source_label=source_label,
+                )
+            )
+            seen_slugs.add(entry.name)
+        elif entry.is_file() and entry.suffix.lower() == ".zip":
+            loaded = _load_single_zip(entry, source_label=source_label)
+            if loaded and loaded["id"] not in seen_slugs:
+                catalog.append(loaded)
+                seen_slugs.add(loaded["id"])
+
+    if dist_dir.is_dir():
+        for zp in sorted(dist_dir.glob("*.zip")):
+            if zp.stem not in seen_slugs:
+                loaded = _load_single_zip(zp, source_label=source_label)
+                if loaded:
+                    catalog.append(loaded)
+                    seen_slugs.add(loaded["id"])
+
+    return catalog
+
+
+def fetch_skills_from_agent_registry(
+    project: str,
+    location: str,
+    scope: str = "private",
+    query: str = "",
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Fetches governed skills & active revision ZIPs from `agentregistry.googleapis.com`."""
+    res = fetch_agent_registry_catalog(
+        project=project,
+        location=location,
+        build_record=_build_skill_record,
+        parse_frontmatter=parse_frontmatter,
+        scope=scope,
+        query=query,
+        limit=limit,
+    )
+    return res["skills"]
+
+
+def build_dependency_graph(catalog: list[dict[str, Any]]) -> dict[str, Any]:
+    known_ids = {s["id"].lower(): s["id"] for s in catalog}
+    for s in catalog:
+        known_ids[s["name"].lower()] = s["id"]
+
+    nodes = [
+        {
+            "id": s["id"],
+            "name": s["name"],
+            "urn": s["urn"],
+            "source_type": s.get("source_type", "local"),
+            "steps": s["workflow"]["stats"]["steps"],
+            "tools": len(s["workflow"]["tools"]),
+        }
+        for s in catalog
+    ]
+    edges: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for s in catalog:
+        for target_raw in s["workflow"]["subskills"]:
+            resolved = known_ids.get(target_raw.lower(), target_raw)
+            pair = (s["id"], resolved)
+            if pair[0] != pair[1] and pair not in seen:
+                seen.add(pair)
+                edges.append({"source": pair[0], "target": pair[1], "external": resolved not in {c["id"] for c in catalog}})
+    return {"nodes": nodes, "edges": edges}
+
+
+def _summarize_sources(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts: dict[tuple[str, str], int] = {}
+    for s in catalog:
+        key = (str(s.get("source_type") or "local"), str(s.get("source_label") or "Local Workspace"))
+        counts[key] = counts.get(key, 0) + 1
+    return [{"source_type": k[0], "source_label": k[1], "count": v} for k, v in sorted(counts.items())]
+
+
+def render_portal_html(
+    catalog: list[dict[str, Any]],
+    title: str = "Skill Studio",
+    writable: bool = False,
+    source_mode: str = "local",
+    defaults: dict[str, str] | None = None,
+    iap_user: str = "",
+) -> str:
+    """Renders a 100% self-contained, zero-CDN HTML portal (strict CSP safe)."""
+    dep_graph = build_dependency_graph(catalog)
+    return _render_portal_ui_html(
+        catalog=catalog,
+        dep_graph=dep_graph,
+        title=title,
+        writable=writable,
+        source_mode=source_mode,
+        defaults=defaults or {},
+        iap_user=iap_user,
+    )
+
+
+class PortalHandler(BaseHTTPRequestHandler):
+    catalog: list[dict[str, Any]] = []
+    portal_title: str = "Skill Studio"
+    skills_dir: pathlib.Path | None = None
+    writable: bool = False
+    source_mode: str = "local"
+    default_project: str = os.environ.get("GCP_PROJECT", "")
+    default_location: str = os.environ.get("GCP_LOCATION", "global")
+    default_engine_id: str = os.environ.get("GE_ENGINE_ID", "global-gemini-enterprise")
+    _lock = threading.Lock()
+
+    def _get_iap_user(self) -> str:
+        raw = str(self.headers.get("X-Goog-Authenticated-User-Email") or "").strip()
+        if ":" in raw:
+            return raw.split(":", 1)[1].strip()
+        return raw
+
+    def _get_defaults(self) -> dict[str, str]:
+        return {
+            "project": self.default_project or "",
+            "location": self.default_location or "global",
+            "engine_id": self.default_engine_id or "global-gemini-enterprise",
+            "skills_dir": str(self.skills_dir) if self.skills_dir else "",
+        }
+
+    def _reload_catalog_locked(self) -> None:
+        if self.skills_dir is not None:
+            type(self).catalog = load_skills_from_directory(self.skills_dir)
+
+    def _read_json_body(self, max_bytes: int = 12_000_000) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > max_bytes:
+            raise ValueError("Empty or oversized JSON request body")
+        raw = self.rfile.read(length).decode("utf-8")
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            raise ValueError("Expected a JSON object payload")
+        return obj
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        iap_user = self._get_iap_user()
+
+        if path == "/health":
+            self._send_json(
+                {
+                    "status": "ok",
+                    "skills_count": len(self.catalog),
+                    "writable": bool(self.writable),
+                    "dag_editor": True,
+                    "sprawl_governance": True,
+                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url"],
+                }
+            )
+        elif path == "/api/capabilities":
+            self._send_json(
+                {
+                    "writable": bool(self.writable),
+                    "source": self.source_mode,
+                    "skills_dir": str(self.skills_dir) if self.skills_dir else None,
+                    "defaults": self._get_defaults(),
+                    "iap_user": iap_user,
+                    "sprawl_governance": True,
+                    "connected_sources": _summarize_sources(self.catalog),
+                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url"],
+                }
+            )
+        elif path == "/api/sources/status":
+            self._send_json(
+                {
+                    "skills_count": len(self.catalog),
+                    "connected_sources": _summarize_sources(self.catalog),
+                    "defaults": self._get_defaults(),
+                    "iap_user": iap_user,
+                }
+            )
+        elif path == "/api/sources/discover":
+            qs = urllib.parse.parse_qs(parsed.query)
+            project = (qs.get("project", [""])[0] or self.default_project or "").strip()
+            try:
+                info = discover_gcp_sources(project)
+                self._send_json(info, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Discovery failed: {exc}"}, status=502)
+        elif path == "/api/skills":
+            self._send_json(self.catalog)
+        elif path == "/api/graph":
+            self._send_json(build_dependency_graph(self.catalog))
+        elif path == "/api/sprawl":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                stale_days = max(1, min(3650, int(qs.get("stale_days", ["90"])[0] or "90")))
+            except ValueError:
+                stale_days = 90
+            raw_kt = qs.get("known_tools", [""])[0]
+            known_tools = [t.strip() for t in re.split(r"[,\s]+", raw_kt) if t.strip()]
+            report = analyze_catalog_sprawl(self.catalog, known_tools=known_tools, stale_days=stale_days)
+            fmt = (qs.get("format", ["json"])[0] or "json").strip().lower()
+            if fmt in ("md", "markdown"):
+                md_bytes = render_sprawl_report_markdown(report).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="skill-sprawl-audit.md"')
+                self.send_header("Content-Length", str(len(md_bytes)))
+                self.end_headers()
+                self.wfile.write(md_bytes)
+            else:
+                self._send_json(report)
+        elif path == "/api/sprawl/demo-pack":
+            demo_skills = build_sprawl_demo_pack_skills()
+            self._send_json({"status": "ok", "count": len(demo_skills), "skills": demo_skills})
+        elif path.startswith("/api/skill/") and path.endswith("/export.zip"):
+            slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/export.zip").strip("/"))
+            match = next((s for s in self.catalog if s["id"] == slug), None)
+            if match is None:
+                self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+                return
+            try:
+                raw_md = match.get("full_skill_md") or serialize_workflow_to_skill_md(match)
+                zbytes = build_skill_zip_bytes(
+                    slug=match["name"] or slug,
+                    skill_md_text=raw_md,
+                    extra_files=match.get("extra_files") or [],
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{match["name"] or slug}.zip"')
+            self.send_header("Content-Length", str(len(zbytes)))
+            self.end_headers()
+            self.wfile.write(zbytes)
+        elif path.startswith("/api/skill/"):
+            slug = urllib.parse.unquote(path.removeprefix("/api/skill/").strip("/"))
+            match = next((s for s in self.catalog if s["id"] == slug), None)
+            if match is not None:
+                self._send_json(match)
+            else:
+                self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+        else:
+            body = render_portal_html(
+                self.catalog,
+                title=self.portal_title,
+                writable=self.writable,
+                source_mode=self.source_mode,
+                defaults=self._get_defaults(),
+                iap_user=iap_user,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urllib.parse.urlsplit(self.path).path
+
+        if path == "/api/sprawl/analyze":
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                skills = payload.get("skills") if isinstance(payload.get("skills"), list) else self.catalog
+                stale_days = max(1, min(3650, int(payload.get("stale_days") or 90)))
+                raw_kt = payload.get("known_tools") or []
+                if isinstance(raw_kt, str):
+                    known_tools = [t.strip() for t in re.split(r"[,\s]+", raw_kt) if t.strip()]
+                else:
+                    known_tools = [str(t).strip() for t in raw_kt if str(t).strip()]
+                report = analyze_catalog_sprawl(skills, known_tools=known_tools, stale_days=stale_days)
+                if str(payload.get("format") or "").lower() in ("md", "markdown"):
+                    report["markdown"] = render_sprawl_report_markdown(report)
+                self._send_json(report, status=200)
+            except Exception as exc:
+                self._send_json({"error": f"Sprawl analysis failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/sprawl/route-test":
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                skills = payload.get("skills") if isinstance(payload.get("skills"), list) else self.catalog
+                prompt = str(payload.get("prompt") or "")
+                top_k = max(1, min(10, int(payload.get("top_k") or 5)))
+                res = simulate_prompt_routing(skills, prompt, top_k=top_k)
+                self._send_json(res, status=200)
+            except Exception as exc:
+                self._send_json({"error": f"Routing simulation failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/sprawl/remediate":
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                skill = payload.get("skill")
+                if not isinstance(skill, dict):
+                    raise ValueError("Missing `skill` payload object.")
+                action = str(payload.get("action") or "").strip()
+                params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+                peer = payload.get("peer_skill") if isinstance(payload.get("peer_skill"), dict) else None
+
+                rem = remediate_skill_markdown(skill, action, params=params, peer_skill=peer)
+                updated_md = rem["full_skill_md"]
+                raw_b = updated_md.encode("utf-8")
+                orig_files = list(skill.get("files") or [])
+                if not orig_files:
+                    orig_files = [{"path": "SKILL.md", "size_bytes": len(raw_b)}]
+                else:
+                    for f in orig_files:
+                        if str(f.get("path", "")).lower().endswith("skill.md"):
+                            f["size_bytes"] = len(raw_b)
+                recompiled = _build_skill_record(
+                    slug=str(skill.get("id") or skill.get("name") or "skill"),
+                    urn=str(skill.get("urn") or f"urn:skill:local:remediated:{skill.get('name', 'skill')}"),
+                    scan_state=str(skill.get("scan_state") or "REMEDIATED"),
+                    skill_filename="SKILL.md",
+                    raw=updated_md,
+                    files_inv=orig_files,
+                    total_b=sum(int(f.get("size_bytes") or 0) for f in orig_files),
+                    max_b=max((int(f.get("size_bytes") or 0) for f in orig_files), default=len(raw_b)),
+                    max_depth=2,
+                    extra_files=skill.get("extra_files") or [],
+                    source_type=str(skill.get("source_type") or "local"),
+                    source_label=str(skill.get("sub_source") or skill.get("source_label") or "Local Workspace"),
+                )
+                if skill.get("registry_resource"):
+                    recompiled["registry_resource"] = skill["registry_resource"]
+                if skill.get("is_sprawl_sandbox"):
+                    recompiled["is_sprawl_sandbox"] = True
+
+                out_resp: dict[str, Any] = {
+                    "status": "remediated",
+                    "action": action,
+                    "summary": rem["summary"],
+                    "skill": recompiled,
+                }
+                if rem.get("deprecated_peer_md") and peer:
+                    p_md = rem["deprecated_peer_md"]
+                    p_b = p_md.encode("utf-8")
+                    p_files = list(peer.get("files") or [{"path": "SKILL.md", "size_bytes": len(p_b)}])
+                    recompiled_peer = _build_skill_record(
+                        slug=str(peer.get("id") or peer.get("name") or "peer"),
+                        urn=str(peer.get("urn") or f"urn:skill:local:deprecated:{peer.get('name', 'peer')}"),
+                        scan_state="DEPRECATED",
+                        skill_filename="SKILL.md",
+                        raw=p_md,
+                        files_inv=p_files,
+                        total_b=sum(int(f.get("size_bytes") or 0) for f in p_files),
+                        max_b=max((int(f.get("size_bytes") or 0) for f in p_files), default=len(p_b)),
+                        max_depth=2,
+                        extra_files=peer.get("extra_files") or [],
+                        source_type=str(peer.get("source_type") or "local"),
+                        source_label=str(peer.get("sub_source") or peer.get("source_label") or "Local Workspace"),
+                    )
+                    if peer.get("registry_resource"):
+                        recompiled_peer["registry_resource"] = peer["registry_resource"]
+                    if peer.get("is_sprawl_sandbox"):
+                        recompiled_peer["is_sprawl_sandbox"] = True
+                    out_resp["deprecated_peer"] = recompiled_peer
+
+                self._send_json(out_resp, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Remediation failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/validate-dag":
+            try:
+                payload = self._read_json_body()
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            nodes = payload.get("nodes") or []
+            edges = payload.get("edges") or []
+            dag = validate_dag_acyclic(nodes, edges)
+            result: dict[str, Any] = {
+                "dag": dag,
+                "mermaid": _render_mermaid_source(nodes, edges),
+            }
+            if dag["is_acyclic"]:
+                try:
+                    skill_md = serialize_workflow_to_skill_md(payload)
+                    result["full_skill_md"] = skill_md
+                    slug = str(payload.get("name") or payload.get("id") or "draft-skill").strip().lower()
+                    meta, body, has_fm = parse_frontmatter(skill_md)
+                    wf = compile_skill_workflow(meta, body)
+                    result["compliance"] = validate_agent_registry_compliance(
+                        slug, "SKILL.md", skill_md, meta, has_fm, len(skill_md.encode("utf-8")), len(skill_md.encode("utf-8")), 1, workflow=wf
+                    )
+                except ValueError as exc:
+                    result["serialize_error"] = str(exc)
+            self._send_json(result, status=200 if dag["is_acyclic"] else 422)
+            return
+
+        if path == "/api/compile-markdown":
+            try:
+                payload = self._read_json_body()
+                raw_md = str(payload.get("raw_markdown") or "")
+                if not raw_md.strip():
+                    raise ValueError("Empty SKILL.md content")
+                meta, _, _ = parse_frontmatter(raw_md)
+                slug = str(meta.get("name") or payload.get("slug") or "imported-skill").strip().lower()
+                raw_bytes = raw_md.encode("utf-8")
+                skill_rec = _build_skill_record(
+                    slug=slug,
+                    urn=f"urn:skill:local:studio:private-{slug}",
+                    scan_state="STUDIO_COMPILED",
+                    skill_filename="SKILL.md",
+                    raw=raw_md,
+                    files_inv=[{"path": "SKILL.md", "size_bytes": len(raw_bytes)}],
+                    total_b=len(raw_bytes),
+                    max_b=len(raw_bytes),
+                    max_depth=1,
+                    source_type=str(payload.get("source_type") or "upload"),
+                    source_label=str(payload.get("source_label") or "Studio Compiled"),
+                )
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            self._send_json({"skill": skill_rec})
+            return
+
+        if path == "/api/sources/connect":
+            try:
+                payload = self._read_json_body()
+                src = str(payload.get("source") or "").strip().lower()
+                query = str(payload.get("query") or "").strip()
+                category = str(payload.get("category") or "").strip().lower()
+                publisher_filter = str(payload.get("publisher_filter") or "all").strip().lower()
+                limit = int(payload.get("limit") or 24)
+                project = str(payload.get("project") or self.default_project or "").strip()
+                location = str(payload.get("location") or self.default_location or "global").strip()
+                engine_id = str(payload.get("engine_id") or self.default_engine_id or "global-gemini-enterprise").strip()
+
+                if src == "agent_registry":
+                    if not project:
+                        raise ValueError("GCP Project ID is required for Agent Registry.")
+                    scope = str(payload.get("scope") or "private").strip().lower()
+                    if scope not in ("private", "gemini_enterprise", "google_cloud", "partner", "all"):
+                        scope = "private"
+                    res = fetch_agent_registry_catalog(
+                        project=project,
+                        location=location,
+                        build_record=_build_skill_record,
+                        parse_frontmatter=parse_frontmatter,
+                        scope=scope,
+                        query=query,
+                        category=category,
+                        limit=limit,
+                    )
+                    self._send_json(res, status=200)
+                    return
+
+                if src == "skills_store":
+                    if not project:
+                        raise ValueError("GCP Project ID is required for Skills Store.")
+                    catalog_kind = str(payload.get("catalog") or "gemini_enterprise").strip().lower()
+                    if catalog_kind == "gemini_engine":
+                        res = fetch_gemini_engine_attached_skills(
+                            project=project,
+                            location=location,
+                            engine_id=engine_id,
+                            build_record=_build_skill_record,
+                            parse_frontmatter=parse_frontmatter,
+                            query=query,
+                            category=category,
+                            publisher_filter=publisher_filter,
+                            limit=limit,
+                        )
+                    else:
+                        if catalog_kind not in ("gemini_enterprise", "google_cloud", "partner", "private", "all"):
+                            catalog_kind = "gemini_enterprise"
+                        res = fetch_agent_registry_catalog(
+                            project=project,
+                            location=location,
+                            build_record=_build_skill_record,
+                            parse_frontmatter=parse_frontmatter,
+                            scope=catalog_kind,
+                            query=query,
+                            category=category,
+                            limit=limit,
+                        )
+                    self._send_json(res, status=200)
+                    return
+
+                if src == "local":
+                    dir_raw = str(payload.get("skills_dir") or (str(self.skills_dir) if self.skills_dir else "")).strip()
+                    if not dir_raw:
+                        raise ValueError("Local skills directory path is required.")
+                    target_path = pathlib.Path(dir_raw).expanduser().resolve()
+                    if not target_path.is_dir():
+                        raise ValueError(f"Directory not found on server: '{target_path}'")
+                    skills = load_skills_from_directory(target_path, source_label=f"Local · {target_path.name}")
+                    if category and category != "all":
+                        skills = [s for s in skills if s.get("category") == category]
+                    if query:
+                        ql = query.lower()
+                        skills = [
+                            s for s in skills
+                            if ql in s["id"].lower() or ql in s["name"].lower() or ql in s["description"].lower()
+                        ]
+                    self._send_json(
+                        {
+                            "skills": skills[: max(1, min(limit, 200))],
+                            "source_type": "local",
+                            "source_label": f"Local · {target_path.name}",
+                            "matched_total": len(skills),
+                            "errors": [],
+                        },
+                        status=200,
+                    )
+                    return
+
+                raise ValueError(f"Unsupported connector source: '{src}' (expected agent_registry, skills_store, or local)")
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=403)
+                return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"Connector error: {exc}"}, status=502)
+                return
+
+        if path == "/api/sources/publish":
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                target = str(payload.get("target") or "agent_registry").strip().lower()
+                project = str(payload.get("project") or self.default_project or "").strip()
+                location = str(payload.get("location") or self.default_location or "global").strip()
+                engine_id = str(payload.get("engine_id") or self.default_engine_id or "global-gemini-enterprise").strip()
+                sharing_scope = str(payload.get("sharing_scope") or "ALL_USERS").strip().upper()
+                slug = str(payload.get("name") or payload.get("id") or "").strip().lower()
+                if not slug or len(slug) > 64 or not KEBAB_RE.match(slug):
+                    raise ValueError(f"Invalid skill identifier (kebab-case <= 64 required): '{slug}'")
+
+                # Strictly validate Acyclic DAG before pushing to Cloud
+                nodes = payload.get("nodes") or (payload.get("workflow") or {}).get("nodes") or []
+                edges = payload.get("edges") or (payload.get("workflow") or {}).get("edges") or []
+                if nodes:
+                    dag_chk = validate_dag_acyclic(nodes, edges)
+                    if not dag_chk["is_acyclic"]:
+                        cyc = " → ".join(dag_chk["cycles"][0]) if dag_chk["cycles"] else "cycle"
+                        self._send_json(
+                            {"error": f"Blocked publish: skill DAG contains a cycle ({cyc}). Resolve before publishing."},
+                            status=422,
+                        )
+                        return
+
+                raw_md = str(payload.get("full_skill_md") or "").strip()
+                if not raw_md:
+                    raw_md = serialize_workflow_to_skill_md(payload)
+                meta, _, _ = parse_frontmatter(raw_md)
+                desc = str(payload.get("description") or meta.get("description") or f"Skill {slug}").strip()[:1024]
+                zbytes = build_skill_zip_bytes(
+                    slug=slug,
+                    skill_md_text=raw_md,
+                    extra_files=payload.get("extra_files") or [],
+                )
+                pub_res = publish_skill_to_gcp(
+                    target=target,
+                    project=project,
+                    location=location,
+                    slug=slug,
+                    description=desc,
+                    skill_md_text=raw_md,
+                    zip_bytes=zbytes,
+                    engine_id=engine_id,
+                    sharing_scope=sharing_scope,
+                    existing_registry_resource=str(payload.get("registry_resource") or ""),
+                )
+                self._send_json({"status": "published", "result": pub_res}, status=200)
+                return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=403)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"Publish failed: {exc}"}, status=502)
+                return
+
+        if path == "/api/import/upload":
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                skills = ingest_uploaded_payload(
+                    payload=payload,
+                    build_record=_build_skill_record,
+                    parse_frontmatter=parse_frontmatter,
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"Upload parsing failed: {exc}"}, status=400)
+                return
+            self._send_json({"status": "imported", "count": len(skills), "skills": skills}, status=200)
+            return
+
+        if path == "/api/import/url":
+            try:
+                payload = self._read_json_body()
+                url = str(payload.get("url") or "").strip()
+                if not url:
+                    raise ValueError("Provide a valid `https://` GitHub, raw `SKILL.md`, or `.zip` URL.")
+                limit = int(payload.get("limit") or 100)
+                skills = import_skills_from_url(
+                    raw_url=url,
+                    build_record=_build_skill_record,
+                    parse_frontmatter=parse_frontmatter,
+                    limit=limit,
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"URL import failed: {exc}"}, status=502)
+                return
+            self._send_json({"status": "imported", "count": len(skills), "skills": skills}, status=200)
+            return
+
+        if path == "/api/export-zip":
+            try:
+                payload = self._read_json_body()
+                slug = str(payload.get("name") or payload.get("id") or "exported-skill").strip().lower()
+                raw_md = str(payload.get("full_skill_md") or "").strip()
+                if not raw_md:
+                    raw_md = serialize_workflow_to_skill_md(payload)
+                zbytes = build_skill_zip_bytes(
+                    slug=slug,
+                    skill_md_text=raw_md,
+                    extra_files=payload.get("extra_files") or [],
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{slug}.zip"')
+            self.send_header("Content-Length", str(len(zbytes)))
+            self.end_headers()
+            self.wfile.write(zbytes)
+            return
+
+        if path == "/api/skills":
+            if not self.writable or self.skills_dir is None:
+                self._send_json({"error": "Server is in read-only mode — local disk save is disabled"}, status=403)
+                return
+            try:
+                payload = self._read_json_body()
+                with self._lock:
+                    slug, _, _ = save_skill_to_directory(self.skills_dir, payload, create_only=True)
+                    self._reload_catalog_locked()
+                    created = next((s for s in self.catalog if s["id"] == slug), None)
+            except FileExistsError as exc:
+                self._send_json({"error": str(exc)}, status=409)
+                return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"Creation error: {exc}"}, status=500)
+                return
+            self._send_json({"status": "created", "skill": created}, status=201)
+            return
+
+        self._send_json({"error": f"Unknown POST endpoint: {path}"}, status=404)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        path = urllib.parse.urlsplit(self.path).path
+        if not path.startswith("/api/skill/"):
+            self._send_json({"error": f"Unknown PUT endpoint: {path}"}, status=404)
+            return
+        if not self.writable or self.skills_dir is None:
+            self._send_json({"error": "Server is in read-only mode — disk write is disabled"}, status=403)
+            return
+
+        orig_slug = urllib.parse.unquote(path.removeprefix("/api/skill/").strip("/"))
+        if not KEBAB_RE.match(orig_slug):
+            self._send_json({"error": f"Invalid skill identifier: '{orig_slug}'"}, status=400)
+            return
+
+        try:
+            payload = self._read_json_body()
+            new_slug = str(payload.get("name") or orig_slug).strip().lower()
+            payload["name"] = new_slug
+            with self._lock:
+                saved_slug, _, _ = save_skill_to_directory(self.skills_dir, payload, create_only=False)
+                if saved_slug != orig_slug:
+                    delete_skill_from_directory(self.skills_dir, orig_slug)
+                self._reload_catalog_locked()
+                updated = next((s for s in self.catalog if s["id"] == saved_slug), None)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        except Exception as exc:
+            self._send_json({"error": f"Save error: {exc}"}, status=500)
+            return
+        self._send_json({"status": "saved", "skill": updated}, status=200)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        path = urllib.parse.urlsplit(self.path).path
+        if not path.startswith("/api/skill/"):
+            self._send_json({"error": f"Unknown DELETE endpoint: {path}"}, status=404)
+            return
+        if not self.writable or self.skills_dir is None:
+            self._send_json({"error": "Server is in read-only mode — disk delete is disabled"}, status=403)
+            return
+
+        slug = urllib.parse.unquote(path.removeprefix("/api/skill/").strip("/"))
+        try:
+            with self._lock:
+                removed = delete_skill_from_directory(self.skills_dir, slug)
+                if not removed:
+                    self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+                    return
+                self._reload_catalog_locked()
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        self._send_json({"status": "deleted", "id": slug}, status=200)
+
+    def _send_json(self, obj: Any, status: int = 200) -> None:
+        raw = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+
+def load_catalog_from_args_or_env(
+    source: str,
+    skills_dir: str,
+    project: str | None,
+    location: str,
+    scope: str = "private",
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    if source == "agent_registry":
+        if not project:
+            raise ValueError("GCP_PROJECT / --project is required when --source=agent_registry")
+        return fetch_skills_from_agent_registry(project=project, location=location, scope=scope, limit=limit)
+    if source == "skills_store":
+        if not project:
+            raise ValueError("GCP_PROJECT / --project is required when --source=skills_store")
+        return fetch_skills_from_agent_registry(project=project, location=location, scope="gemini_enterprise", limit=limit)
+    return load_skills_from_directory(pathlib.Path(skills_dir), source_label="Bundled Workspace")
+
+
+def _default_skills_dir() -> str:
+    env_dir = os.environ.get("SKILLS_DIR")
+    if env_dir:
+        return env_dir
+    for candidate in ("./skills", "./examples", str(pathlib.Path(__file__).resolve().parent.parent / "examples")):
+        if pathlib.Path(candidate).is_dir():
+            return candidate
+    return "./examples"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Agent Skill Studio — Visual Acyclic DAG Editor & Governance Workbench")
+    sub = parser.add_subparsers(dest="cmd")
+
+    def add_common_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--source",
+            choices=["local", "agent_registry", "skills_store"],
+            default=os.environ.get("SKILL_SOURCE", "local"),
+        )
+        p.add_argument(
+            "--skills-dir",
+            default=_default_skills_dir(),
+            help="Path to local folder containing skill subdirectories or .zip bundles",
+        )
+        p.add_argument("--project", default=os.environ.get("GCP_PROJECT", ""))
+        p.add_argument("--location", default=os.environ.get("GCP_LOCATION", "global"))
+        p.add_argument("--engine-id", default=os.environ.get("GE_ENGINE_ID", "global-gemini-enterprise"))
+        p.add_argument("--title", default=os.environ.get("PORTAL_TITLE", "Skill Studio"))
+
+    p_serve = sub.add_parser("serve", help="Start interactive HTTP server (Viewer + Multi-Source Hub + DAG Studio)")
+    add_common_flags(p_serve)
+    p_serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    p_serve.add_argument(
+        "--read-only",
+        action="store_true",
+        default=os.environ.get("READ_ONLY", "").lower() in ("1", "true", "yes"),
+        help="Disable local disk writes (Studio remains active with .zip / SKILL.md export)",
+    )
+
+    p_export = sub.add_parser("export", help="Generate a standalone zero-CDN HTML portal (Viewer + DAG Studio)")
+    add_common_flags(p_export)
+    p_export.add_argument("--out", required=True, help="Output HTML file path")
+
+    p_check = sub.add_parser("check", help="Audit Agent Registry / agentskills.io compliance & DAG acyclicity")
+    add_common_flags(p_check)
+
+    p_sprawl = sub.add_parser(
+        "sprawl",
+        help="Audit Skill Sprawl (overlap collisions, drift, ownership, tool-disconnected skills) & CI/CD gate",
+    )
+    add_common_flags(p_sprawl)
+    p_sprawl.add_argument("--stale-days", type=int, default=90, help="Review staleness threshold in days (default: 90)")
+    p_sprawl.add_argument("--known-tools", default="", help="Comma-separated list of registered MCP/ADK tools")
+    p_sprawl.add_argument("--format", choices=["text", "json", "md"], default="text", help="Output format")
+    p_sprawl.add_argument("--fail-below", type=int, default=0, help="Exit with code 1 if Health Score < threshold")
+    p_sprawl.add_argument("--strict", action="store_true", help="Exit with code 1 if any CRITICAL overlap or drift exists")
+
+    args = parser.parse_args(argv)
+    if args.cmd is None:
+        # Cloud Run default entrypoint when invoked with `python3 app.py`
+        args = parser.parse_args(["serve"])
+
+    catalog = load_catalog_from_args_or_env(args.source, args.skills_dir, args.project, args.location)
+
+    if args.cmd == "export":
+        out_path = pathlib.Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            render_portal_html(
+                catalog,
+                title=args.title,
+                writable=False,
+                source_mode=args.source,
+                defaults={
+                    "project": args.project or "",
+                    "location": args.location or "global",
+                    "engine_id": args.engine_id or "global-gemini-enterprise",
+                },
+            ),
+            encoding="utf-8",
+        )
+        print(f"Exported: {out_path} ({len(catalog)} skill(s), {out_path.stat().st_size} bytes)")
+        return 0
+
+    if args.cmd == "check":
+        has_fail = False
+        for s in catalog:
+            statuses = [c["status"] for c in s["compliance"]]
+            overall = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else "PASS")
+            if overall == "FAIL":
+                has_fail = True
+            st = s["workflow"]["stats"]
+            dag_tag = f"DAG OK ({st.get('waves', 0)}w/×{st.get('max_parallelism', 1)})" if st.get("is_acyclic", True) else "CYCLE!"
+            print(
+                f"[{overall}] /{s['name']} — {st['steps']} steps, {dag_tag}, "
+                f"{len(s['workflow']['tools'])} tool(s), {st['branches']} branch(es), {st['hitl_gates']} HITL"
+            )
+            for c in s["compliance"]:
+                if c["status"] != "PASS":
+                    print(f"       ↳ [{c['status']}] {c['rule']}")
+        return 1 if has_fail else 0
+
+    if args.cmd == "sprawl":
+        known_tools = [t.strip() for t in re.split(r"[,\s]+", args.known_tools or "") if t.strip()]
+        report = analyze_catalog_sprawl(catalog, known_tools=known_tools, stale_days=max(1, args.stale_days))
+        if args.format == "json":
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif args.format == "md":
+            print(render_sprawl_report_markdown(report))
+        else:
+            sm = report["summary"]
+            print(
+                f"Skill Sprawl Health: {report['health_score']}/100 (Grade {report['grade']}) — "
+                f"{report['skills_total']} skill(s), {report['total_findings']} finding(s)"
+            )
+            print(
+                f"  • Overlaps: {sm['overlap_pairs']} ({sm['critical_overlaps']} critical) | "
+                f"Drift: {sm['drift_groups']} fork/source + {sm['structural_drifts']} structural | "
+                f"Unowned: {sm['unowned_skills']} | Stale: {sm['stale_skills']} | "
+                f"Tool-Disconnected: {sm['tool_disconnected']} | Unguarded Mutations: {sm['unguarded_mutations']}"
+            )
+            for ov in report["overlaps"]:
+                print(f"  [OVERLAP:{ov['severity']}] /{ov['skill_a_name']} ↔ /{ov['skill_b_name']} ({ov['score_pct']}%)")
+            for dg in report["drift_groups"]:
+                print(f"  [DRIFT:{dg['severity']}] {dg['stem']} ({dg['variant_count']} variants)")
+            for d in report["disconnected_skills"]:
+                if d["is_tool_disconnected"]:
+                    print(f"  [NO-TOOLS] /{d['skill_name']} — 0 bound MCP tools, scripts, or sub-skills")
+        failed_score = args.fail_below > 0 and report["health_score"] < args.fail_below
+        failed_strict = args.strict and (
+            report["summary"]["critical_overlaps"] > 0
+            or any(g["severity"] == "CRITICAL" for g in report["drift_groups"])
+        )
+        return 1 if (failed_score or failed_strict) else 0
+
+    PortalHandler.catalog = catalog
+    PortalHandler.portal_title = args.title
+    PortalHandler.source_mode = args.source
+    PortalHandler.default_project = args.project or ""
+    PortalHandler.default_location = args.location or "global"
+    PortalHandler.default_engine_id = args.engine_id or "global-gemini-enterprise"
+    PortalHandler.skills_dir = pathlib.Path(args.skills_dir).resolve() if args.source == "local" else None
+    PortalHandler.writable = bool(args.source == "local" and not args.read_only)
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), PortalHandler)
+    mode_lbl = "local write enabled" if PortalHandler.writable else "cloud / read-only + live connectors"
+    print(f"Skill Studio listening on http://0.0.0.0:{args.port} ({len(catalog)} skill(s), {mode_lbl})")
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

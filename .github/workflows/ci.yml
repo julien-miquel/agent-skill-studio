@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js (for inline JS syntax verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+
+      - name: Run unit test suite (DAG, Connectors, Sprawl, Zero-CDN CSP, JS Syntax)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run CLI Compliance Gate on examples
+        run: python3 app/app.py check --skills-dir examples
+
+      - name: Run CLI Skill Sprawl Governance Gate on examples
+        run: python3 app/app.py sprawl --skills-dir examples --fail-below 90 --strict
