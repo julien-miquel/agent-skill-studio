@@ -2,7 +2,7 @@
 
 **Visual Acyclic DAG Editor, Dry-Run Simulator, and 4-Pillar Governance Workbench for [`agentskills.io`](https://agentskills.io) (`SKILL.md` + `.zip`) and Google Cloud Agent Registry.**
 
-Zero external CDNs. Strict CSP safe. Designed in a calm, content-first Google Material Design 3 light & dark interface without sacrificing a single enterprise workflow or governance capability.
+Zero external CDNs. Strict CSP safe. Built with a clean light and dark interface for authoring, inspecting, simulating, and governing enterprise agent skills.
 
 ![Agent Skill Studio — Flow View (Light Mode)](assets/ui_flow_light.png)
 
@@ -19,12 +19,12 @@ Teams scaling AI agent skills across local repositories, GitHub, **Google Cloud 
 
 ---
 
-## Interface Highlights (Simplified Google Material 3, 100% Feature Parity)
+## Workspace Overview
 
-| Light & Dark Google Aesthetic | Visual DAG Studio |
+| Light & Dark Modes | Visual DAG Studio |
 | :---: | :---: |
 | ![Dark Mode](assets/ui_flow_dark.png) | ![Visual DAG Studio](assets/ui_studio_light.png) |
-| **Native Light (`#FFFFFF`) & Google Dark (`#131314`)** with instant toggle and zero flash of unstyled content. | **3-Pane Visual DAG Studio** with color-coded block palette, Kahn's cycle guard, Undo/Redo, Auto-layout, and live node/edge inspector. |
+| **Native Light (`#FFFFFF`) & Dark (`#131314`) Themes** with instant toggle and zero flash of unstyled content. | **3-Pane Visual DAG Studio** with color-coded block palette, Kahn's cycle guard, Undo/Redo, Auto-layout, and live node/edge inspector. |
 
 | Governance & Prompt Routing Simulator | Live Zero-CDN Mermaid Compiler |
 | :---: | :---: |

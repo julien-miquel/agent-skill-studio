@@ -1,11 +1,7 @@
-"""Zero-CDN Google Material Design 3 CSS design system for Agent Skill Studio.
+"""Zero-CDN CSS design system for Agent Skill Studio.
 
-Follows a calm, content-first Google Cloud / Google AI Studio aesthetic:
-  - Pure Light (#FFFFFF / #F8F9FA) and Google Dark (#131314 / #1E1F20) via CSS `light-dark()`
-  - Single-row 56px top bar (<8% viewport height) with native `popover="auto"` overflow menus
-  - Flat Material 3 tonal & filled pill controls, hairline borders, zero gradient noise
-  - Collapsible sidebar & on-demand `<details>` disclosures (`content-first-noise-reduction`)
-  - Native `<dialog>` scroll-lock + backdrop safety & accessible focus states
+Provides native light/dark theming (`light-dark()`), collapsible sidebar and
+`<details>` disclosures, native `popover="auto"` menus, and accessible modal dialogs.
 """
 
 PORTAL_CSS = r"""
@@ -371,7 +367,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .btn-sm { padding: 5px 12px; font-size: 12px; }
 .btn-xs { padding: 3.5px 9px; font-size: 11px; }
 
-/* ========= Native Material 3 Popover Menus (`content-first-noise-reduction`) ========= */
+/* ========= Native Popover Menus ========= */
 [popover].g-menu {
   margin: 0;
   padding: 6px;
@@ -811,7 +807,7 @@ main {
   margin-bottom: 14px;
 }
 
-/* Slim, De-cluttered Skill Header */
+/* Skill Header */
 .skill-header {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -855,7 +851,7 @@ main {
   flex-wrap: wrap;
 }
 
-/* On-Demand Metadata & Metrics Disclosure (`content-first-noise-reduction`) */
+/* Metadata & Metrics Disclosure */
 details.meta-disclosure {
   margin-top: 8px;
 }

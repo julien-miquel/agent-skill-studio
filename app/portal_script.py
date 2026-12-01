@@ -244,7 +244,7 @@ PORTAL_JS = r"""
       },
     ];
 
-    /* ========= Theme Toggle (`dark-mode-toggle` modern-web-guidance compliant) ========= */
+    /* ========= Theme Toggle (Light / Dark + cross-tab sync) ========= */
     function initThemeToggle() {
       const meta = document.querySelector('meta[name="color-scheme"]');
       const btn = document.getElementById('btn-theme-toggle');
@@ -2677,7 +2677,7 @@ PORTAL_JS = r"""
       </div>`;
     }
 
-    /* ========= Main Workspace Renderer (Google Material 3 Minimalist) ========= */
+    /* ========= Main Workspace Renderer ========= */
     function renderMain() {
       const main = document.getElementById('main-view');
       if (!main) return;
@@ -3349,7 +3349,7 @@ __SPRAWL_JS__
         });
       }
 
-      // Safari closedBy="any" fallback (`modern-web-guidance`)
+      // Safari closedBy="any" fallback
       const supportsClosedBy = 'closedBy' in HTMLDialogElement.prototype;
       document.querySelectorAll('dialog').forEach(dlg => {
         if (!supportsClosedBy && dlg.getAttribute('closedby') === 'any') {
