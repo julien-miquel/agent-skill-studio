@@ -37,12 +37,18 @@ if _APP_DIR not in sys.path:
 from connectors import (  # noqa: E402
     CATEGORY_LABELS,
     classify_skill_category,
+    diff_agent_registry_revisions,
+    discover_gcp_mcp_tools,
     discover_gcp_sources,
     fetch_agent_registry_catalog,
     fetch_gemini_engine_attached_skills,
     import_skills_from_url,
     ingest_uploaded_payload,
+    list_agent_registry_revisions,
+    promote_skill_between_projects,
     publish_skill_to_gcp,
+    rollback_agent_registry_revision,
+    set_agent_registry_skill_state,
 )
 from dag_engine import (  # noqa: E402
     KEBAB_RE,
@@ -55,6 +61,20 @@ from dag_engine import (  # noqa: E402
     validate_dag_acyclic,
 )
 from portal_ui import render_portal_html as _render_portal_ui_html  # noqa: E402
+from skillops_engine import (  # noqa: E402
+    CatalogIndex,
+    SkillOpsStore,
+    analyze_agent_skill_packs,
+    analyze_runtime_telemetry,
+    build_unified_diff,
+    fetch_gcp_runtime_telemetry,
+    generate_default_eval_cases,
+    get_sample_telemetry_events,
+    open_git_pull_request,
+    run_skill_eval_suite,
+    scan_catalog_security,
+    scan_skill_bundle_security,
+)
 from sprawl_engine import (  # noqa: E402
     analyze_catalog_sprawl,
     compute_content_sha256,
@@ -1266,13 +1286,104 @@ class PortalHandler(BaseHTTPRequestHandler):
     default_project: str = os.environ.get("GCP_PROJECT", "")
     default_location: str = os.environ.get("GCP_LOCATION", "global")
     default_engine_id: str = os.environ.get("GE_ENGINE_ID", "global-gemini-enterprise")
+    skillops_store: SkillOpsStore | None = None
+    catalog_index: CatalogIndex = CatalogIndex()
+    _index_sig: tuple[int, tuple[str, ...]] = (-1, ())
     _lock = threading.Lock()
+
+    @classmethod
+    def _get_store(cls) -> SkillOpsStore:
+        if cls.skillops_store is None:
+            db_path: pathlib.Path | None = None
+            if cls.writable and cls.skills_dir is not None:
+                try:
+                    cand = cls.skills_dir / ".skill_studio_state.db"
+                    cand.parent.mkdir(parents=True, exist_ok=True)
+                    db_path = cand
+                except Exception:
+                    db_path = None
+            cls.skillops_store = SkillOpsStore(db_path=db_path)
+        return cls.skillops_store
+
+    @classmethod
+    def _ensure_index(cls) -> CatalogIndex:
+        sig = (len(cls.catalog), tuple(f"{s.get('id')}:{s.get('content_sha256', '')}" for s in cls.catalog))
+        if cls._index_sig != sig:
+            cls.catalog_index.rebuild(cls.catalog)
+            cls._index_sig = sig
+        return cls.catalog_index
+
+    @classmethod
+    def _apply_custom_taxonomy_to_catalog(cls) -> None:
+        tax = cls._get_store().get_taxonomy_and_registry()
+        custom_domains = tax.get("custom_domains") or []
+        label_map = dict(CATEGORY_LABELS)
+        for d in custom_domains:
+            if d.get("key"):
+                label_map[str(d["key"]).lower()] = str(d.get("label") or d["key"])
+        for s in cls.catalog:
+            cat = classify_skill_category(
+                str(s.get("id") or ""),
+                str(s.get("name") or ""),
+                str(s.get("description") or ""),
+                (s.get("workflow") or {}).get("tools") or [],
+                custom_domains=custom_domains,
+            )
+            s["category"] = cat
+            s["category_label"] = label_map.get(cat, cat.title())
+        cls._index_sig = (-1, ())
 
     def _get_iap_user(self) -> str:
         raw = str(self.headers.get("X-Goog-Authenticated-User-Email") or "").strip()
         if ":" in raw:
             return raw.split(":", 1)[1].strip()
         return raw
+
+    def _require_role(self, required_role: str, action: str, resource: str) -> tuple[bool, str, str]:
+        actor = self._get_iap_user()
+        store = self._get_store()
+        ok, role = store.check_permission(actor, required_role)
+        if not ok:
+            store.record_audit(
+                actor=actor or "anonymous",
+                actor_role=role,
+                action=action,
+                resource=resource,
+                status="DENIED",
+                details={"required_role": required_role},
+            )
+            self._send_json(
+                {
+                    "error": f"RBAC denied: role `{role}` cannot perform `{action}` (requires `{required_role}`).",
+                    "actor": actor or "anonymous",
+                    "role": role,
+                    "required_role": required_role,
+                },
+                status=403,
+            )
+            return False, actor, role
+        return True, actor, role
+
+    def _audit(
+        self,
+        actor: str,
+        role: str,
+        action: str,
+        resource: str,
+        status: str = "OK",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            self._get_store().record_audit(
+                actor=actor or "local-workspace",
+                actor_role=role,
+                action=action,
+                resource=resource,
+                status=status,
+                details=details,
+            )
+        except Exception:
+            pass
 
     def _get_defaults(self) -> dict[str, str]:
         return {
@@ -1285,6 +1396,8 @@ class PortalHandler(BaseHTTPRequestHandler):
     def _reload_catalog_locked(self) -> None:
         if self.skills_dir is not None:
             type(self).catalog = load_skills_from_directory(self.skills_dir)
+            type(self)._apply_custom_taxonomy_to_catalog()
+            type(self)._ensure_index()
 
     def _read_json_body(self, max_bytes: int = 12_000_000) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
@@ -1299,7 +1412,10 @@ class PortalHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
         iap_user = self._get_iap_user()
+        store = self._get_store()
+        actor_role = store.resolve_role(iap_user)
 
         if path == "/health":
             self._send_json(
@@ -1309,10 +1425,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "writable": bool(self.writable),
                     "dag_editor": True,
                     "sprawl_governance": True,
-                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url"],
+                    "skillops_enabled": True,
+                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url", "git_pr"],
                 }
             )
         elif path == "/api/capabilities":
+            rbac_cfg = store.get_rbac_config()
             self._send_json(
                 {
                     "writable": bool(self.writable),
@@ -1320,9 +1438,13 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "skills_dir": str(self.skills_dir) if self.skills_dir else None,
                     "defaults": self._get_defaults(),
                     "iap_user": iap_user,
+                    "actor_role": actor_role,
+                    "rbac_enforced": bool(rbac_cfg.get("enforce_rbac")),
+                    "require_four_eyes_approval": bool(rbac_cfg.get("require_four_eyes_approval", True)),
                     "sprawl_governance": True,
+                    "skillops_enabled": True,
                     "connected_sources": _summarize_sources(self.catalog),
-                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url"],
+                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url", "git_pr"],
                 }
             )
         elif path == "/api/sources/status":
@@ -1332,10 +1454,10 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "connected_sources": _summarize_sources(self.catalog),
                     "defaults": self._get_defaults(),
                     "iap_user": iap_user,
+                    "actor_role": actor_role,
                 }
             )
         elif path == "/api/sources/discover":
-            qs = urllib.parse.parse_qs(parsed.query)
             project = (qs.get("project", [""])[0] or self.default_project or "").strip()
             try:
                 info = discover_gcp_sources(project)
@@ -1344,18 +1466,93 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"error": f"Discovery failed: {exc}"}, status=502)
+        elif path == "/api/skills/search":
+            idx = self._ensure_index()
+            try:
+                page = int(qs.get("page", ["1"])[0] or "1")
+                page_size = int(qs.get("page_size", ["25"])[0] or "25")
+            except ValueError:
+                page, page_size = 1, 25
+            res = idx.search(
+                q=qs.get("q", [""])[0],
+                source=qs.get("source", [""])[0],
+                category=qs.get("category", [""])[0],
+                owner=qs.get("owner", [""])[0],
+                lifecycle=qs.get("lifecycle", [""])[0],
+                page=page,
+                page_size=page_size,
+                sort=qs.get("sort", ["name"])[0],
+            )
+            self._send_json(res)
         elif path == "/api/skills":
             self._send_json(self.catalog)
         elif path == "/api/graph":
             self._send_json(build_dependency_graph(self.catalog))
+        elif path == "/api/security":
+            self._send_json(scan_catalog_security(self.catalog))
+        elif path == "/api/packs":
+            try:
+                budget = max(1000, int(qs.get("token_budget", ["16000"])[0] or "16000"))
+            except ValueError:
+                budget = 16000
+            self._send_json(
+                analyze_agent_skill_packs(
+                    self.catalog,
+                    custom_packs=store.list_custom_packs(),
+                    default_token_budget=budget,
+                )
+            )
+        elif path == "/api/eval/defaults":
+            self._send_json({"cases": generate_default_eval_cases(self.catalog)})
+        elif path == "/api/taxonomy":
+            self._send_json(store.get_taxonomy_and_registry())
+        elif path == "/api/rbac":
+            self._send_json(
+                {
+                    "actor": iap_user or "local-workspace",
+                    "role": actor_role,
+                    "config": store.get_rbac_config(),
+                }
+            )
+        elif path == "/api/approvals":
+            status_f = qs.get("status", [""])[0]
+            self._send_json({"approvals": store.list_approval_requests(status=status_f)})
+        elif path == "/api/audit":
+            try:
+                lim = int(qs.get("limit", ["100"])[0] or "100")
+            except ValueError:
+                lim = 100
+            act_f = qs.get("action", [""])[0]
+            self._send_json({"events": store.list_audit_events(limit=lim, action_filter=act_f)})
+        elif path == "/api/telemetry":
+            try:
+                zdays = max(1, int(qs.get("zombie_days", ["30"])[0] or "30"))
+            except ValueError:
+                zdays = 30
+            events = store.list_telemetry_events()
+            self._send_json(analyze_runtime_telemetry(self.catalog, events, zombie_days=zdays))
+        elif path == "/api/telemetry/demo-pack":
+            self._send_json({"events": get_sample_telemetry_events(self.catalog)})
+        elif path == "/api/revisions":
+            project = (qs.get("project", [""])[0] or self.default_project or "").strip()
+            location = (qs.get("location", [""])[0] or self.default_location or "global").strip()
+            resource = (qs.get("resource", [""])[0] or qs.get("slug", [""])[0] or "").strip()
+            try:
+                info = list_agent_registry_revisions(project=project, location=location, skill_resource=resource)
+                self._send_json(info, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Revisions query failed: {exc}"}, status=502)
         elif path == "/api/sprawl":
-            qs = urllib.parse.parse_qs(parsed.query)
             try:
                 stale_days = max(1, min(3650, int(qs.get("stale_days", ["90"])[0] or "90")))
             except ValueError:
                 stale_days = 90
             raw_kt = qs.get("known_tools", [""])[0]
             known_tools = [t.strip() for t in re.split(r"[,\s]+", raw_kt) if t.strip()]
+            if not known_tools and qs.get("use_registry", [""])[0].lower() in ("1", "true", "yes"):
+                known_tools = [t["name"] for t in (store.get_taxonomy_and_registry().get("mcp_tools") or []) if t.get("name")]
             report = analyze_catalog_sprawl(self.catalog, known_tools=known_tools, stale_days=stale_days)
             fmt = (qs.get("format", ["json"])[0] or "json").strip().lower()
             if fmt in ("md", "markdown"):
@@ -1371,6 +1568,13 @@ class PortalHandler(BaseHTTPRequestHandler):
         elif path == "/api/sprawl/demo-pack":
             demo_skills = build_sprawl_demo_pack_skills()
             self._send_json({"status": "ok", "count": len(demo_skills), "skills": demo_skills})
+        elif path.startswith("/api/skill/") and path.endswith("/security"):
+            slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/security").strip("/"))
+            match = next((s for s in self.catalog if s["id"] == slug), None)
+            if match is None:
+                self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+            else:
+                self._send_json(scan_skill_bundle_security(match))
         elif path.startswith("/api/skill/") and path.endswith("/export.zip"):
             slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/export.zip").strip("/"))
             match = next((s for s in self.catalog if s["id"] == slug), None)
@@ -1449,6 +1653,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sprawl/remediate":
+            ok_r, actor, role = self._require_role("author", "sprawl_remediate", "sprawl")
+            if not ok_r:
+                return
             try:
                 payload = self._read_json_body(max_bytes=12_000_000)
                 skill = payload.get("skill")
@@ -1517,6 +1724,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                         recompiled_peer["is_sprawl_sandbox"] = True
                     out_resp["deprecated_peer"] = recompiled_peer
 
+                self._audit(actor, role, "sprawl_remediate", recompiled["id"], details={"action": action})
                 self._send_json(out_resp, status=200)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
@@ -1683,6 +1891,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                 return
 
         if path == "/api/sources/publish":
+            ok_r, actor, role = self._require_role("author", "publish_cloud", "gcp")
+            if not ok_r:
+                return
             try:
                 payload = self._read_json_body(max_bytes=12_000_000)
                 target = str(payload.get("target") or "agent_registry").strip().lower()
@@ -1710,6 +1921,20 @@ class PortalHandler(BaseHTTPRequestHandler):
                 raw_md = str(payload.get("full_skill_md") or "").strip()
                 if not raw_md:
                     raw_md = serialize_workflow_to_skill_md(payload)
+                sec_res = scan_skill_bundle_security(
+                    {"id": slug, "name": slug, "full_skill_md": raw_md, "extra_files": payload.get("extra_files") or []}
+                )
+                if sec_res["critical_count"] > 0 and not payload.get("allow_security_override"):
+                    self._audit(actor, role, "publish_cloud", slug, status="BLOCKED", details={"security": sec_res["critical_count"]})
+                    self._send_json(
+                        {
+                            "error": f"Blocked publish: {sec_res['critical_count']} CRITICAL static security finding(s) detected.",
+                            "security": sec_res,
+                        },
+                        status=422,
+                    )
+                    return
+
                 meta, _, _ = parse_frontmatter(raw_md)
                 desc = str(payload.get("description") or meta.get("description") or f"Skill {slug}").strip()[:1024]
                 zbytes = build_skill_zip_bytes(
@@ -1729,7 +1954,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                     sharing_scope=sharing_scope,
                     existing_registry_resource=str(payload.get("registry_resource") or ""),
                 )
-                self._send_json({"status": "published", "result": pub_res}, status=200)
+                self._audit(actor, role, "publish_cloud", slug, status="OK", details={"target": target, "project": project})
+                self._send_json({"status": "published", "result": pub_res, "security": sec_res}, status=200)
                 return
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
@@ -1740,6 +1966,394 @@ class PortalHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": f"Publish failed: {exc}"}, status=502)
                 return
+
+        if path == "/api/security/scan":
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                target_skill = payload.get("skill") if isinstance(payload.get("skill"), dict) else payload
+                report = scan_skill_bundle_security(target_skill)
+                self._send_json(report, status=200)
+            except Exception as exc:
+                self._send_json({"error": f"Security scan failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/git/pr":
+            ok_r, actor, role = self._require_role("author", "git_open_pr", "git")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                slug = str(payload.get("skill_slug") or payload.get("name") or payload.get("id") or "").strip().lower()
+                raw_md = str(payload.get("full_skill_md") or payload.get("skill_md") or "").strip()
+                if not raw_md and payload.get("nodes"):
+                    raw_md = serialize_workflow_to_skill_md(payload)
+                extra_files = payload.get("extra_files") or []
+                sec_res = scan_skill_bundle_security({"id": slug, "name": slug, "full_skill_md": raw_md, "extra_files": extra_files})
+                if sec_res["critical_count"] > 0 and not payload.get("dry_run") and not payload.get("allow_security_override"):
+                    self._audit(actor, role, "git_open_pr", slug, status="BLOCKED", details={"critical": sec_res["critical_count"]})
+                    self._send_json(
+                        {
+                            "error": f"Blocked PR: {sec_res['critical_count']} CRITICAL security finding(s) in bundle.",
+                            "security": sec_res,
+                        },
+                        status=422,
+                    )
+                    return
+
+                pr_res = open_git_pull_request(
+                    provider=str(payload.get("provider") or "github"),
+                    repo_url=str(payload.get("repo_url") or ""),
+                    skill_slug=slug,
+                    skill_md=raw_md,
+                    extra_files=extra_files,
+                    base_branch=str(payload.get("base_branch") or "main"),
+                    branch_name=str(payload.get("branch_name") or ""),
+                    target_dir=str(payload.get("target_dir") or "skills"),
+                    pr_title=str(payload.get("pr_title") or ""),
+                    pr_body=str(payload.get("pr_body") or ""),
+                    token=str(payload.get("token") or ""),
+                    api_base=str(payload.get("api_base") or ""),
+                    dry_run=bool(payload.get("dry_run", False)),
+                )
+                pr_res["security"] = sec_res
+                self._audit(
+                    actor,
+                    role,
+                    "git_open_pr",
+                    slug,
+                    status="DRY_RUN" if pr_res.get("status") == "dry_run" else "OK",
+                    details={"provider": pr_res.get("provider"), "repo": pr_res.get("repo"), "branch": pr_res.get("branch")},
+                )
+                self._send_json(pr_res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"GitOps PR failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/revisions/diff":
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                if "text_a" in payload or "text_b" in payload:
+                    diff_res = build_unified_diff(
+                        text_a=str(payload.get("text_a") or ""),
+                        text_b=str(payload.get("text_b") or ""),
+                        label_a=str(payload.get("label_a") or "rev-a"),
+                        label_b=str(payload.get("label_b") or "rev-b"),
+                    )
+                else:
+                    diff_res = diff_agent_registry_revisions(
+                        project=str(payload.get("project") or self.default_project or "").strip(),
+                        location=str(payload.get("location") or self.default_location or "global").strip(),
+                        skill_resource=str(payload.get("resource") or payload.get("slug") or "").strip(),
+                        rev_a=str(payload.get("rev_a") or "").strip(),
+                        rev_b=str(payload.get("rev_b") or "").strip(),
+                    )
+                self._send_json(diff_res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Revision diff failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/revisions/rollback":
+            ok_r, actor, role = self._require_role("approver", "revision_rollback", "agent_registry")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                res = rollback_agent_registry_revision(
+                    project=str(payload.get("project") or self.default_project or "").strip(),
+                    location=str(payload.get("location") or self.default_location or "global").strip(),
+                    skill_resource=str(payload.get("resource") or payload.get("slug") or "").strip(),
+                    target_revision=str(payload.get("target_revision") or "").strip(),
+                )
+                self._audit(actor, role, "revision_rollback", res["resource"], details={"target_revision": res["revision_id"]})
+                self._send_json(res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Revision rollback failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/revisions/state":
+            ok_r, actor, role = self._require_role("approver", "revision_set_state", "agent_registry")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                res = set_agent_registry_skill_state(
+                    project=str(payload.get("project") or self.default_project or "").strip(),
+                    location=str(payload.get("location") or self.default_location or "global").strip(),
+                    skill_resource=str(payload.get("resource") or payload.get("slug") or "").strip(),
+                    target_state=str(payload.get("target_state") or "").strip(),
+                )
+                self._audit(actor, role, "revision_set_state", res["resource"], details={"target_state": res["target_state"]})
+                self._send_json(res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Lifecycle state update failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/revisions/promote":
+            ok_r, actor, role = self._require_role("approver", "environment_promote", "agent_registry")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                slug = str(payload.get("slug") or payload.get("name") or payload.get("id") or "").strip().lower()
+                raw_md = str(payload.get("full_skill_md") or "").strip()
+                extra_files = payload.get("extra_files") or []
+                if not raw_md:
+                    match = next((s for s in self.catalog if s["id"] == slug), None)
+                    if match:
+                        raw_md = str(match.get("full_skill_md") or "")
+                        extra_files = match.get("extra_files") or []
+                if not raw_md:
+                    raise ValueError("Provide `full_skill_md` or a valid catalog skill `slug` to promote.")
+                sec_res = scan_skill_bundle_security({"id": slug, "name": slug, "full_skill_md": raw_md, "extra_files": extra_files})
+                if sec_res["critical_count"] > 0:
+                    self._send_json(
+                        {"error": f"Promotion blocked: {sec_res['critical_count']} CRITICAL security finding(s).", "security": sec_res},
+                        status=422,
+                    )
+                    return
+                meta, _, _ = parse_frontmatter(raw_md)
+                desc = str(payload.get("description") or meta.get("description") or f"Promoted skill {slug}")[:1024]
+                zbytes = build_skill_zip_bytes(slug=slug, skill_md_text=raw_md, extra_files=extra_files)
+                res = promote_skill_between_projects(
+                    source_project=str(payload.get("source_project") or self.default_project or "").strip(),
+                    source_location=str(payload.get("source_location") or self.default_location or "global").strip(),
+                    target_project=str(payload.get("target_project") or "").strip(),
+                    target_location=str(payload.get("target_location") or "global").strip(),
+                    slug=slug,
+                    description=desc,
+                    skill_md_text=raw_md,
+                    zip_bytes=zbytes,
+                    target_mode=str(payload.get("target_mode") or "agent_registry").strip().lower(),
+                    target_engine_id=str(payload.get("target_engine_id") or self.default_engine_id or "global-gemini-enterprise").strip(),
+                    sharing_scope=str(payload.get("sharing_scope") or "ALL_USERS").strip().upper(),
+                )
+                self._audit(
+                    actor,
+                    role,
+                    "environment_promote",
+                    slug,
+                    details={"source_project": res["source_project"], "target_project": res["target_project"]},
+                )
+                self._send_json(res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Environment promotion failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/packs":
+            ok_r, actor, role = self._require_role("author", "pack_upsert", "packs")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                store = self._get_store()
+                saved = store.upsert_custom_pack(payload, actor=actor or "local-workspace")
+                self._audit(actor, role, "pack_upsert", saved["id"], details={"skills": len(saved["skill_ids"])})
+                report = analyze_agent_skill_packs(self.catalog, custom_packs=store.list_custom_packs())
+                self._send_json({"status": "saved", "pack": saved, "packs_report": report}, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Pack save failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/eval/run":
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                skills = payload.get("skills") if isinstance(payload.get("skills"), list) else self.catalog
+                cases = payload.get("cases") if isinstance(payload.get("cases"), list) else None
+                mode = str(payload.get("mode") or "deterministic").strip().lower()
+                project = str(payload.get("project") or self.default_project or "").strip()
+                location = str(payload.get("location") or self.default_location or "global").strip()
+                model = str(payload.get("model") or "gemini-2.5-flash").strip()
+                res = run_skill_eval_suite(
+                    catalog=skills,
+                    test_cases=cases,
+                    mode=mode,
+                    project=project,
+                    location=location,
+                    model=model,
+                )
+                actor = self._get_iap_user()
+                role = self._get_store().resolve_role(actor)
+                self._audit(actor, role, "eval_run", mode, details={"pass_rate_pct": res["pass_rate_pct"], "total": res["total"]})
+                self._send_json(res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Eval suite failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/taxonomy":
+            ok_r, actor, role = self._require_role("admin", "taxonomy_update", "taxonomy")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                store = self._get_store()
+                updated = store.save_taxonomy_and_registry(
+                    custom_domains=payload.get("custom_domains") if "custom_domains" in payload else None,
+                    mcp_tools=payload.get("mcp_tools") if "mcp_tools" in payload else None,
+                )
+                with self._lock:
+                    type(self)._apply_custom_taxonomy_to_catalog()
+                self._audit(
+                    actor,
+                    role,
+                    "taxonomy_update",
+                    "taxonomy",
+                    details={"custom_domains": len(updated["custom_domains"]), "mcp_tools": len(updated["mcp_tools"])},
+                )
+                self._send_json(updated, status=200)
+            except Exception as exc:
+                self._send_json({"error": f"Taxonomy update failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/taxonomy/discover-mcp":
+            ok_r, actor, role = self._require_role("author", "mcp_discover", "taxonomy")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                project = str(payload.get("project") or self.default_project or "").strip()
+                location = str(payload.get("location") or self.default_location or "global").strip()
+                res = discover_gcp_mcp_tools(project=project, location=location)
+                if payload.get("save") and res["tools"]:
+                    store = self._get_store()
+                    cur = store.get_taxonomy_and_registry().get("mcp_tools") or []
+                    store.save_taxonomy_and_registry(mcp_tools=cur + res["tools"])
+                self._audit(actor, role, "mcp_discover", project, details={"discovered": res["discovered_count"]})
+                self._send_json(res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"MCP discovery failed: {exc}"}, status=502)
+            return
+
+        if path == "/api/rbac":
+            ok_r, actor, role = self._require_role("admin", "rbac_update", "rbac")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                store = self._get_store()
+                cfg = store.save_rbac_config(payload)
+                self._audit(actor, role, "rbac_update", "rbac", details={"enforce_rbac": cfg["enforce_rbac"]})
+                self._send_json({"status": "saved", "config": cfg}, status=200)
+            except Exception as exc:
+                self._send_json({"error": f"RBAC update failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/approvals":
+            ok_r, actor, role = self._require_role("author", "approval_request", "approvals")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                skill_id = str(payload.get("skill_id") or "").strip()
+                action = str(payload.get("action") or "publish").strip()
+                target = str(payload.get("target") or "production").strip()
+                summary = str(payload.get("summary") or f"Request {action} for /{skill_id} to {target}").strip()
+                if not skill_id:
+                    raise ValueError("`skill_id` is required.")
+                req = self._get_store().create_approval_request(
+                    skill_id=skill_id,
+                    action=action,
+                    target=target,
+                    summary=summary,
+                    payload=payload.get("payload") if isinstance(payload.get("payload"), dict) else {},
+                    requested_by=actor or str(payload.get("requested_by") or "local-author"),
+                )
+                self._audit(actor, role, "approval_request", req["id"], details={"skill_id": skill_id, "action": action})
+                self._send_json({"status": "pending", "approval": req}, status=201)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Approval request failed: {exc}"}, status=500)
+            return
+
+        if path.startswith("/api/approvals/") and path.endswith("/decide"):
+            req_id = urllib.parse.unquote(path.removeprefix("/api/approvals/").removesuffix("/decide").strip("/"))
+            ok_r, actor, role = self._require_role("approver", "approval_decide", req_id)
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                decision = str(payload.get("decision") or "").strip().upper()
+                note = str(payload.get("note") or "").strip()
+                approver_id = actor or str(payload.get("approver") or "local-approver")
+                updated = self._get_store().decide_approval_request(
+                    req_id=req_id,
+                    approver=approver_id,
+                    decision=decision,
+                    note=note,
+                )
+                self._audit(approver_id, role, "approval_decide", req_id, details={"decision": decision})
+                self._send_json({"status": decision.lower(), "approval": updated}, status=200)
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except PermissionError as exc:
+                self._audit(actor, role, "approval_decide", req_id, status="DENIED", details={"reason": str(exc)})
+                self._send_json({"error": str(exc)}, status=403)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Approval decision failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/telemetry/ingest":
+            ok_r, actor, role = self._require_role("author", "telemetry_ingest", "telemetry")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                store = self._get_store()
+                if payload.get("load_sample"):
+                    events = get_sample_telemetry_events(self.catalog)
+                    n_ins = store.ingest_telemetry_events(events, replace_source="telemetry_sandbox")
+                else:
+                    events = payload.get("events") if isinstance(payload.get("events"), list) else []
+                    n_ins = store.ingest_telemetry_events(events)
+                self._audit(actor, role, "telemetry_ingest", "telemetry", details={"ingested": n_ins})
+                report = analyze_runtime_telemetry(self.catalog, store.list_telemetry_events())
+                self._send_json({"status": "ingested", "ingested_count": n_ins, "report": report}, status=200)
+            except Exception as exc:
+                self._send_json({"error": f"Telemetry ingest failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/telemetry/fetch-gcp":
+            ok_r, actor, role = self._require_role("author", "telemetry_fetch_gcp", "telemetry")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                project = str(payload.get("project") or self.default_project or "").strip()
+                days = max(1, min(365, int(payload.get("days") or 30)))
+                events = fetch_gcp_runtime_telemetry(
+                    project=project,
+                    days=days,
+                    filter_extra=str(payload.get("filter") or ""),
+                    limit=int(payload.get("limit") or 250),
+                )
+                store = self._get_store()
+                n_ins = store.ingest_telemetry_events(events, replace_source="gcp_cloud_logging")
+                self._audit(actor, role, "telemetry_fetch_gcp", project, details={"ingested": n_ins, "days": days})
+                report = analyze_runtime_telemetry(self.catalog, store.list_telemetry_events(), zombie_days=days)
+                self._send_json({"status": "fetched", "ingested_count": n_ins, "report": report}, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"GCP telemetry fetch failed: {exc}"}, status=502)
+            return
 
         if path == "/api/import/upload":
             try:
@@ -1804,6 +2418,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/skills":
+            ok_r, actor, role = self._require_role("author", "skill_create", "local")
+            if not ok_r:
+                return
             if not self.writable or self.skills_dir is None:
                 self._send_json({"error": "Server is in read-only mode — local disk save is disabled"}, status=403)
                 return
@@ -1822,6 +2439,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": f"Creation error: {exc}"}, status=500)
                 return
+            self._audit(actor, role, "skill_create", slug)
             self._send_json({"status": "created", "skill": created}, status=201)
             return
 
@@ -1831,6 +2449,9 @@ class PortalHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if not path.startswith("/api/skill/"):
             self._send_json({"error": f"Unknown PUT endpoint: {path}"}, status=404)
+            return
+        ok_r, actor, role = self._require_role("author", "skill_update", path)
+        if not ok_r:
             return
         if not self.writable or self.skills_dir is None:
             self._send_json({"error": "Server is in read-only mode — disk write is disabled"}, status=403)
@@ -1857,12 +2478,29 @@ class PortalHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"error": f"Save error: {exc}"}, status=500)
             return
+        self._audit(actor, role, "skill_update", saved_slug, details={"renamed_from": orig_slug} if saved_slug != orig_slug else {})
         self._send_json({"status": "saved", "skill": updated}, status=200)
 
     def do_DELETE(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/api/packs/"):
+            pack_id = urllib.parse.unquote(path.removeprefix("/api/packs/").strip("/"))
+            ok_r, actor, role = self._require_role("author", "pack_delete", pack_id)
+            if not ok_r:
+                return
+            removed = self._get_store().delete_custom_pack(pack_id)
+            if not removed:
+                self._send_json({"error": f"Pack '{pack_id}' not found"}, status=404)
+                return
+            self._audit(actor, role, "pack_delete", pack_id)
+            self._send_json({"status": "deleted", "id": pack_id}, status=200)
+            return
+
         if not path.startswith("/api/skill/"):
             self._send_json({"error": f"Unknown DELETE endpoint: {path}"}, status=404)
+            return
+        ok_r, actor, role = self._require_role("author", "skill_delete", path)
+        if not ok_r:
             return
         if not self.writable or self.skills_dir is None:
             self._send_json({"error": "Server is in read-only mode — disk delete is disabled"}, status=403)
@@ -1879,6 +2517,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json({"error": str(exc)}, status=400)
             return
+        self._audit(actor, role, "skill_delete", slug)
         self._send_json({"status": "deleted", "id": slug}, status=200)
 
     def _send_json(self, obj: Any, status: int = 200) -> None:
@@ -1923,7 +2562,7 @@ def _default_skills_dir() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Agent Skill Studio — Visual Acyclic DAG Editor & Governance Workbench")
+    parser = argparse.ArgumentParser(description="Agent Skill Studio — Visual Acyclic DAG Editor & SkillOps Workbench")
     sub = parser.add_subparsers(dest="cmd")
 
     def add_common_flags(p: argparse.ArgumentParser) -> None:
@@ -1942,7 +2581,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--engine-id", default=os.environ.get("GE_ENGINE_ID", "global-gemini-enterprise"))
         p.add_argument("--title", default=os.environ.get("PORTAL_TITLE", "Skill Studio"))
 
-    p_serve = sub.add_parser("serve", help="Start interactive HTTP server (Viewer + Multi-Source Hub + DAG Studio)")
+    p_serve = sub.add_parser("serve", help="Start interactive HTTP server (Viewer + Multi-Source Hub + DAG Studio + SkillOps)")
     add_common_flags(p_serve)
     p_serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     p_serve.add_argument(
@@ -1958,6 +2597,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_check = sub.add_parser("check", help="Audit Agent Registry / agentskills.io compliance & DAG acyclicity")
     add_common_flags(p_check)
+    p_check.add_argument("--security", action="store_true", help="Also fail if static security scanner finds CRITICAL/HIGH issues")
 
     p_sprawl = sub.add_parser(
         "sprawl",
@@ -1969,6 +2609,25 @@ def main(argv: list[str] | None = None) -> int:
     p_sprawl.add_argument("--format", choices=["text", "json", "md"], default="text", help="Output format")
     p_sprawl.add_argument("--fail-below", type=int, default=0, help="Exit with code 1 if Health Score < threshold")
     p_sprawl.add_argument("--strict", action="store_true", help="Exit with code 1 if any CRITICAL overlap or drift exists")
+
+    p_sec = sub.add_parser(
+        "security",
+        help="Run multi-file static security scan (Python AST, SAST, secrets, prompt-injection) & CI/CD gate",
+    )
+    add_common_flags(p_sec)
+    p_sec.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
+    p_sec.add_argument("--strict", action="store_true", help="Also fail on MEDIUM/LOW warnings")
+
+    p_eval = sub.add_parser(
+        "eval",
+        help="Run Golden Eval Suite (prompt routing, tool contract, HITL, DAG acyclicity) & CI/CD gate",
+    )
+    add_common_flags(p_eval)
+    p_eval.add_argument("--eval-file", default="", help="Optional JSON file containing golden test cases")
+    p_eval.add_argument("--mode", choices=["deterministic", "vertex_llm"], default="deterministic")
+    p_eval.add_argument("--model", default="gemini-2.5-flash")
+    p_eval.add_argument("--min-pass-rate", type=float, default=90.0, help="Exit with code 1 if pass rate < threshold")
+    p_eval.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
 
     args = parser.parse_args(argv)
     if args.cmd is None:
@@ -2013,7 +2672,58 @@ def main(argv: list[str] | None = None) -> int:
             for c in s["compliance"]:
                 if c["status"] != "PASS":
                     print(f"       ↳ [{c['status']}] {c['rule']}")
+            if getattr(args, "security", False):
+                sec = scan_skill_bundle_security(s)
+                if sec["status"] == "FAIL":
+                    has_fail = True
+                    print(f"       ↳ [SECURITY:FAIL] {sec['critical_count']} critical, {sec['high_count']} high finding(s)")
         return 1 if has_fail else 0
+
+    if args.cmd == "security":
+        report = scan_catalog_security(catalog)
+        if args.format == "json":
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Skill Security Audit: [{report['status']}] Score {report['score']}/100 — "
+                f"{report['skills_scanned']} skill(s), {report['files_scanned']} file(s), "
+                f"{report['python_files_checked']} Python AST check(s), {report['total_findings']} finding(s)"
+            )
+            for item in report["per_skill"]:
+                print(f"  [{item['status']}] /{item['skill_name']} (score {item['score']}/100, {item['files_scanned']} file(s))")
+                for f in item["findings"]:
+                    print(f"       ↳ [{f['severity']}] {f['file']}:{f['line']} {f['rule']} — {f['message']}")
+        if report["status"] == "FAIL":
+            return 1
+        if args.strict and report["total_findings"] > 0:
+            return 1
+        return 0
+
+    if args.cmd == "eval":
+        custom_cases: list[dict[str, Any]] | None = None
+        if args.eval_file:
+            raw_eval = json.loads(pathlib.Path(args.eval_file).read_text(encoding="utf-8"))
+            custom_cases = raw_eval.get("cases") if isinstance(raw_eval, dict) else raw_eval
+        report = run_skill_eval_suite(
+            catalog=catalog,
+            test_cases=custom_cases,
+            mode=args.mode,
+            project=args.project,
+            location=args.location,
+            model=args.model,
+        )
+        if args.format == "json":
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Golden Eval Suite ({report['mode']}): {report['passed']}/{report['total']} passed "
+                f"({report['pass_rate_pct']}%, Grade {report['grade']}, avg margin {report['avg_margin_pct']}%)"
+            )
+            for r in report["results"]:
+                print(f"  [{r['status']}] {r['id']} -> expected /{r['expected_skill']}, got /{r['actual_skill'] or 'NONE'} ({r['score_pct']}%)")
+                for fl in r["failures"]:
+                    print(f"       ↳ {fl}")
+        return 1 if report["pass_rate_pct"] < float(args.min_pass_rate) else 0
 
     if args.cmd == "sprawl":
         known_tools = [t.strip() for t in re.split(r"[,\s]+", args.known_tools or "") if t.strip()]
@@ -2056,6 +2766,9 @@ def main(argv: list[str] | None = None) -> int:
     PortalHandler.default_engine_id = args.engine_id or "global-gemini-enterprise"
     PortalHandler.skills_dir = pathlib.Path(args.skills_dir).resolve() if args.source == "local" else None
     PortalHandler.writable = bool(args.source == "local" and not args.read_only)
+    PortalHandler.skillops_store = None
+    PortalHandler._apply_custom_taxonomy_to_catalog()
+    PortalHandler._ensure_index()
     server = ThreadingHTTPServer(("0.0.0.0", args.port), PortalHandler)
     mode_lbl = "local write enabled" if PortalHandler.writable else "cloud / read-only + live connectors"
     print(f"Skill Studio listening on http://0.0.0.0:{args.port} ({len(catalog)} skill(s), {mode_lbl})")

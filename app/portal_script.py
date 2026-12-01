@@ -70,6 +70,23 @@ PORTAL_JS = r"""
       sprawlKnownTools: '',
       pendingOwnerSkillIds: [],
       pendingBindToolSkillId: null,
+      // SkillOps multi-file, security & enterprise lifecycle state
+      activeFileBySkill: {},
+      securityCacheBySkill: {},
+      skillopsSubView: 'packs',
+      skillops: {
+        packs: null,
+        evalMode: 'deterministic',
+        evalCasesText: '',
+        evalResult: null,
+        revisions: null,
+        diffResult: null,
+        telemetry: null,
+        rbac: null,
+        approvals: [],
+        audit: [],
+        taxonomy: null,
+      },
     };
 
     const SUPPORTS_POPOVER = 'popover' in HTMLElement.prototype;
@@ -2044,6 +2061,7 @@ PORTAL_JS = r"""
             nodes: s.workflow.nodes,
             edges: s.workflow.edges,
             extra_files: s.extra_files || [],
+            deleted_files: s._deleted_files || [],
           }),
         });
         const data = await res.json();
@@ -2904,6 +2922,10 @@ PORTAL_JS = r"""
           ${STATE.codeSubView === 'split' ? `<div class="mermaid-split">${visualPanel}${editorPanel}</div>` : STATE.codeSubView === 'visual' ? visualPanel : skillMdPanel}`;
       } else if (STATE.activeTab === 'sprawl') {
         tabBody = renderSprawlTab(getCachedSprawlReport());
+      } else if (STATE.activeTab === 'files') {
+        tabBody = renderFilesSecurityTab(s);
+      } else if (STATE.activeTab === 'skillops') {
+        tabBody = renderSkillOpsTab(s);
       }
 
       const sprawlReport = getCachedSprawlReport();
@@ -2914,6 +2936,7 @@ PORTAL_JS = r"""
           ? `<span class="badge ${activeSprawl.sprawl_severity.toLowerCase()}" title="${esc((activeSprawl.flags || []).map(f => f.label).join(' · '))}">${esc(activeSprawl.sprawl_severity)} sprawl</span>`
           : '';
       const isDirty = STATE.dirtyIds.has(s.id);
+      const bundleFileCount = 1 + (s.extra_files || []).length;
 
       const markup = `
         <div class="skill-header">
@@ -2959,6 +2982,7 @@ PORTAL_JS = r"""
                 ${UI_ICO.more}
               </button>
               <div id="menu-skill-actions" popover="auto" class="g-menu" role="menu" aria-label="Skill actions">
+                <button type="button" class="g-menu-item" id="btn-open-git-pr" role="menuitem">${UI_ICO.cloud}<span>Open Git PR / MR</span></button>
                 <button type="button" class="g-menu-item" id="btn-dl-md" role="menuitem">${UI_ICO.file}<span>Download SKILL.md</span></button>
                 <button type="button" class="g-menu-item" id="btn-dup-skill" role="menuitem">${UI_ICO.copy}<span>Duplicate skill</span></button>
                 ${CAPS.writable && !isDirty ? `<button type="button" class="g-menu-item" id="btn-save-skill" role="menuitem">${UI_ICO.save}<span>Save to local disk</span></button>` : ''}
@@ -2967,17 +2991,19 @@ PORTAL_JS = r"""
             </div>
           </div>
 
-          <div class="tabs" role="tablist">
-            <button type="button" class="tab-btn ${STATE.activeTab === 'flow' ? 'active' : ''}" data-tab="flow">Flow <span class="tab-count">${s.workflow.nodes.length}</span></button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'studio' ? 'active' : ''}" data-tab="studio">Studio</button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'deps' ? 'active' : ''}" data-tab="deps">Dependencies <span class="tab-count">${depModel.edges.length}</span></button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'code' ? 'active' : ''}" data-tab="code">Code &amp; Mermaid</button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'audit' ? 'active' : ''}" data-tab="audit">Compliance <span class="tab-count">${st}</span></button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'sprawl' ? 'active' : ''}" data-tab="sprawl">Governance <span class="tab-count">${sprawlReport.total_findings ? sprawlReport.total_findings : '✓'}</span></button>
+          <div class="tabs" focusgroup="tablist nomemory" role="tablist" aria-label="Skill workspace views">
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'flow' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'flow' ? 'true' : 'false'}" ${STATE.activeTab === 'flow' ? 'focusgroupstart' : ''} data-tab="flow">Flow <span class="tab-count">${s.workflow.nodes.length}</span></button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'studio' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'studio' ? 'true' : 'false'}" ${STATE.activeTab === 'studio' ? 'focusgroupstart' : ''} data-tab="studio">Studio</button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'deps' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'deps' ? 'true' : 'false'}" ${STATE.activeTab === 'deps' ? 'focusgroupstart' : ''} data-tab="deps">Dependencies <span class="tab-count">${depModel.edges.length}</span></button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'code' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'code' ? 'true' : 'false'}" ${STATE.activeTab === 'code' ? 'focusgroupstart' : ''} data-tab="code">Code &amp; Mermaid</button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'files' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'files' ? 'true' : 'false'}" ${STATE.activeTab === 'files' ? 'focusgroupstart' : ''} data-tab="files">Files &amp; Security <span class="tab-count">${bundleFileCount}</span></button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'audit' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'audit' ? 'true' : 'false'}" ${STATE.activeTab === 'audit' ? 'focusgroupstart' : ''} data-tab="audit">Compliance <span class="tab-count">${st}</span></button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'sprawl' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'sprawl' ? 'true' : 'false'}" ${STATE.activeTab === 'sprawl' ? 'focusgroupstart' : ''} data-tab="sprawl">Governance <span class="tab-count">${sprawlReport.total_findings ? sprawlReport.total_findings : '✓'}</span></button>
+            <button type="button" role="tab" class="tab-btn ${STATE.activeTab === 'skillops' ? 'active' : ''}" aria-selected="${STATE.activeTab === 'skillops' ? 'true' : 'false'}" ${STATE.activeTab === 'skillops' ? 'focusgroupstart' : ''} data-tab="skillops">SkillOps</button>
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel" role="tabpanel">
           ${tabBody}
         </div>`;
 
@@ -2988,8 +3014,13 @@ PORTAL_JS = r"""
     function wireMainEvents(main, s) {
       wirePopovers(main);
       wireZoomControls(main);
+      wireAccessibleTablists(main);
       if (STATE.activeTab === 'sprawl') {
         wireSprawlTabEvents(main, getCachedSprawlReport());
+      } else if (STATE.activeTab === 'files') {
+        wireFilesSecurityEvents(main, s);
+      } else if (STATE.activeTab === 'skillops') {
+        wireSkillOpsEvents(main, s);
       }
 
       main.querySelectorAll('[data-tab]').forEach(btn => {
@@ -2999,6 +3030,7 @@ PORTAL_JS = r"""
         });
       });
       document.getElementById('btn-publish-cloud')?.addEventListener('click', () => { closePopover('menu-skill-actions'); openPublishDialog(s); });
+      document.getElementById('btn-open-git-pr')?.addEventListener('click', () => { closePopover('menu-skill-actions'); openGitPrDialog(s); });
       document.getElementById('btn-studio-publish')?.addEventListener('click', () => openPublishDialog(s));
       document.getElementById('btn-dl-md')?.addEventListener('click', () => { closePopover('menu-skill-actions'); downloadSkillMarkdown(s); });
       document.getElementById('btn-dl-zip')?.addEventListener('click', () => downloadSkillZip(s));
@@ -3335,9 +3367,11 @@ PORTAL_JS = r"""
     }
 
 __SPRAWL_JS__
+__SKILLOPS_JS__
 
     function wireDialogsAndGlobalDnD() {
       wirePopovers(document);
+      wireGitPrDialog();
       if (!SUPPORTS_POPOVER) {
         document.addEventListener('click', () => {
           document.querySelectorAll('[popover].\\:popover-open').forEach(p => p.classList.remove(':popover-open'));

@@ -16,6 +16,7 @@ import json
 from typing import Any
 
 from portal_script import PORTAL_JS
+from portal_skillops_js import PORTAL_SKILLOPS_JS
 from portal_sprawl_js import PORTAL_SPRAWL_JS
 from portal_styles import PORTAL_CSS
 
@@ -45,6 +46,7 @@ def render_portal_html(
 
     js_block = (
         PORTAL_JS.replace("__SPRAWL_JS__", PORTAL_SPRAWL_JS)
+        .replace("__SKILLOPS_JS__", PORTAL_SKILLOPS_JS)
         .replace("__CATALOG_JSON__", safe_catalog_json)
         .replace("__DEP_GRAPH_JSON__", safe_graph_json)
         .replace("__CAPABILITIES_JSON__", safe_caps_json)
@@ -746,6 +748,67 @@ _HTML_SHELL = r"""<!DOCTYPE html>
       <div class="dlg-foot">
         <button type="button" class="btn-secondary" data-close-dialog="dlg-bind-tool">Cancel</button>
         <button type="submit" class="btn-action">Bind tool &amp; recompile</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Open GitOps Pull Request / Merge Request -->
+  <dialog id="dlg-git-pr" closedby="any" aria-labelledby="dlg-git-pr-title">
+    <div class="dlg-head">
+      <h1 id="dlg-git-pr-title">Open GitOps Pull Request / Merge Request</h1>
+      <button type="button" class="dlg-close" data-close-dialog="dlg-git-pr" aria-label="Close modal">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form id="form-git-pr">
+      <div class="dlg-body">
+        <div id="git-pr-preflight" class="discover-strip"></div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="git-pr-provider">Git Provider</label>
+            <select id="git-pr-provider">
+              <option value="github" selected>GitHub (REST v3 PR)</option>
+              <option value="gitlab">GitLab (REST v4 MR)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="git-pr-repo">Repository (<code>owner/repo</code> or HTTPS URL)</label>
+            <input type="text" id="git-pr-repo" required placeholder="org/agent-skills-repo">
+          </div>
+        </div>
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="git-pr-base">Base Branch</label>
+            <input type="text" id="git-pr-base" value="main" required>
+          </div>
+          <div class="field">
+            <label for="git-pr-branch">Feature Branch</label>
+            <input type="text" id="git-pr-branch" placeholder="skillops/my-skill">
+          </div>
+          <div class="field">
+            <label for="git-pr-dir">Target Directory</label>
+            <input type="text" id="git-pr-dir" value="skills">
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="git-pr-title">PR / MR Title</label>
+            <input type="text" id="git-pr-title" required placeholder="feat(skill): update skill bundle">
+          </div>
+          <div class="field">
+            <label for="git-pr-token">Access Token (optional if set on server)</label>
+            <input type="password" id="git-pr-token" placeholder="ghp_… or glpat-…">
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-top:4px;cursor:pointer;">
+          <input type="checkbox" id="git-pr-dry-run" checked>
+          <span><strong>Dry-Run Preview</strong> — validate branch, file manifest &amp; security gate without pushing</span>
+        </label>
+        <div id="git-pr-result" style="display:none;padding:10px 14px;border-radius:10px;font-size:12px;line-height:1.5;margin-top:10px;white-space:pre-line;"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn-secondary" data-close-dialog="dlg-git-pr">Cancel</button>
+        <button type="submit" class="btn-action" id="btn-submit-git-pr">Run GitOps PR</button>
       </div>
     </form>
   </dialog>

@@ -51,9 +51,17 @@ Teams scaling AI agent skills across local repositories, GitHub, **Google Cloud 
   - **Cross-Source & Internal Drift** — side-by-side SHA & line diffs, HITL gate regression alerts, shadow/unused `allowed-tools` 1-click sync.
   - **Ownership, Staleness & HITL Safety** — owner/team roster, configurable review SLA, unguarded mutation detection, bulk metadata stamping.
   - **Tool-Disconnected & Broken Refs** — flags prompt-only skills, missing bundled scripts, broken `@sub-skills`, and unregistered MCP tools with 1-click tool binding.
-- **Dual-Plane Cloud Publishing & Portable Exports**:
-  - Publish or update directly to **Agent Registry** (immutable `.zip` revision) and/or **Gemini Enterprise Skills Store** (`skillAgentDefinition`) after strict acyclic validation.
+- **Dual-Plane Cloud Publishing, GitOps & Portable Exports**:
+  - Publish or update directly to **Agent Registry** (immutable `.zip` revision) and/or **Gemini Enterprise Skills Store** (`skillAgentDefinition`) after strict acyclic and static security validation.
+  - **GitOps PR / MR Write-Back** — create a feature branch, commit `SKILL.md` + companion files, and open a **GitHub PR** or **GitLab MR** (with offline `dry_run` preview).
   - Export compliant `.zip` archives, `SKILL.md`, `.svg` Mermaid graphs, `.md`/`.json` governance audits, or a standalone static `.html` portal.
+- **Enterprise SkillOps Workbench (`Files & Security` + `SkillOps` tabs)**:
+  - **Multi-File Companion Editor & Static Security Gate** — edit `SKILL.md`, `scripts/`, `references/`, and `assets/` with Python AST/bytecode checks, SAST, hardcoded secret detection, and prompt-injection heuristics.
+  - **Agent Registry Revisions & Multi-Env Promotion** — list immutable revisions, unified diff, 1-click `defaultRevision` rollback, lifecycle state transitions (`ACTIVE` / `DEPRECATED` / `DISABLED` / `DECOMMISSIONED`), and cross-project promotion (`dev` → `staging` → `prod`).
+  - **Agent Skill Packs & Context Token Budget** — group skills per agent/engine/domain/custom pack, monitor system-prompt token budget, and isolate intra-pack routing collisions.
+  - **Golden Eval Suite** — automated prompt-routing, tool-contract, HITL, and DAG regression tests (`deterministic` CI/offline mode + optional **Vertex AI Gemini** semantic routing benchmark).
+  - **IAP RBAC, 4-Eyes Approval Queue, Custom Taxonomy & MCP Registry** — SQLite-backed roles (`viewer` / `author` / `approver` / `admin`), strict anti-self-approval 4-eyes workflow, persistent audit trail, configurable business domains, and dynamic GCP MCP tool discovery.
+  - **Inverted-Index Paginated Search & Runtime Telemetry** — sub-50ms paginated search (`/api/skills/search`) plus Cloud Logging / webhook telemetry ingestion with zombie-skill and HITL friction analytics.
 
 ---
 
@@ -130,11 +138,17 @@ pip install -e .
 skill-studio serve --skills-dir examples --port 8080
 ```
 
-### 3. CLI Compliance, Governance & Static Export
+### 3. CLI Compliance, Security, Eval, Governance & Static Export
 
 ```bash
-# Audit agentskills.io compliance and strict DAG acyclicity
-python3 app/app.py check --skills-dir examples
+# Audit agentskills.io compliance, DAG acyclicity, and static security
+python3 app/app.py check --skills-dir examples --security
+
+# Run multi-file static security scan (Python AST, SAST, secrets, prompt-injection)
+python3 app/app.py security --skills-dir examples --strict
+
+# Run Golden Eval Suite (deterministic CI/offline or --mode vertex_llm)
+python3 app/app.py eval --skills-dir examples --min-pass-rate 95
 
 # Run 4-pillar Skill Sprawl governance audit (CI/CD gate)
 python3 app/app.py sprawl --skills-dir examples --fail-below 90 --strict
@@ -152,7 +166,7 @@ gcloud run deploy agent-skill-studio \
   --set-env-vars "GCP_PROJECT=<YOUR_PROJECT_ID>,GCP_LOCATION=global,READ_ONLY=true"
 ```
 
-When fronted by **Identity-Aware Proxy (IAP)**, Agent Skill Studio automatically reads `X-Goog-Authenticated-User-Email` to display the signed-in identity and pre-fill governance ownership stamps.
+When fronted by **Identity-Aware Proxy (IAP)**, Agent Skill Studio automatically reads `X-Goog-Authenticated-User-Email` to enforce RBAC (`viewer` / `author` / `approver` / `admin`), 4-eyes release approvals, persistent SQLite audit logging, and governance ownership stamps.
 
 ---
 
@@ -162,14 +176,16 @@ When fronted by **Identity-Aware Proxy (IAP)**, Agent Skill Studio automatically
 agent-skill-studio/
 ├── app/
 │   ├── __init__.py
-│   ├── app.py                 # HTTP server, REST API & CLI (serve, check, sprawl, export)
-│   ├── connectors.py          # Agent Registry, GE Skills Store, GitHub, Upload & Cloud Publishers
+│   ├── app.py                 # HTTP server, REST API & CLI (serve, check, security, eval, sprawl, export)
+│   ├── connectors.py          # Agent Registry (CRUD, revisions, rollback, state, promote), GE Store, GitHub & MCP discovery
 │   ├── dag_engine.py          # Kahn topological waves, 3-color DFS cycle guard, SKILL.md serializer
 │   ├── sprawl_engine.py       # 4-pillar Skill Sprawl analysis, routing simulator & remediations
-│   ├── portal_ui.py           # Zero-CDN HTML shell, popovers, and modal dialogs
-│   ├── portal_styles.py       # Light and dark CSS design system (`light-dark()`)
+│   ├── skillops_engine.py     # Static security scanner, GitOps PRs, Agent Packs, Eval Suite, CatalogIndex, Telemetry & SQLite RBAC/Audit
+│   ├── portal_ui.py           # Zero-CDN HTML shell, popovers, and modal dialogs (incl. GitOps PR dialog)
+│   ├── portal_styles.py       # Light and dark CSS design system (`light-dark()`), scrolling tabs & responsive tables
 │   ├── portal_script.py       # Interactive SVG DAG canvas, Zoom HUD, Dry-Run, Mermaid compiler
 │   ├── portal_sprawl_js.py    # Client-side Sprawl & Governance workbench
+│   ├── portal_skillops_js.py  # Client-side Multi-File Editor, Security Gate & Enterprise SkillOps workbench
 │   └── requirements.txt       # Minimal pinned dependencies (PyYAML, google-auth, requests)
 ├── examples/                  # Bundled acyclic DAG skill examples
 │   ├── enterprise-dag-orchestrator/
@@ -181,7 +197,7 @@ agent-skill-studio/
 ├── assets/                    # UI screenshots (Light & Dark modes)
 ├── README_architecture_infographic.jpg
 ├── README_architecture_mermaid.png
-├── .github/workflows/ci.yml   # Automated CI: tests, JS check, compliance & sprawl gates
+├── .github/workflows/ci.yml   # Automated CI: tests, JS check, compliance, security, eval & sprawl gates
 ├── Dockerfile                 # Non-root Python 3.12 Cloud Run container
 ├── pyproject.toml             # Packaging & `skill-studio` CLI entry point
 ├── SKILL.md                   # agentskills.io self-descriptor

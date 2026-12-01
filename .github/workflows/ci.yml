@@ -28,8 +28,14 @@ jobs:
       - name: Run unit test suite (DAG, Connectors, Sprawl, Zero-CDN CSP, JS Syntax)
         run: python3 -m unittest discover -s tests -v
 
-      - name: Run CLI Compliance Gate on examples
-        run: python3 app/app.py check --skills-dir examples
+      - name: Run CLI Compliance & Security Gate on examples
+        run: python3 app/app.py check --skills-dir examples --security
+
+      - name: Run CLI Multi-File Static Security Audit on examples
+        run: python3 app/app.py security --skills-dir examples --strict
+
+      - name: Run CLI Golden Eval Suite on examples
+        run: python3 app/app.py eval --skills-dir examples --min-pass-rate 95
 
       - name: Run CLI Skill Sprawl Governance Gate on examples
         run: python3 app/app.py sprawl --skills-dir examples --fail-below 90 --strict

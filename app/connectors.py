@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import difflib
 import io
 import ipaddress
 import os
@@ -64,9 +65,26 @@ CATEGORY_LABELS: dict[str, str] = {
 }
 
 
-def classify_skill_category(slug: str, name: str = "", description: str = "", tools: list[str] | None = None) -> str:
-    """Classifies a skill into a clean domain category using word-boundary rules."""
+def classify_skill_category(
+    slug: str,
+    name: str = "",
+    description: str = "",
+    tools: list[str] | None = None,
+    custom_domains: list[dict[str, Any]] | None = None,
+) -> str:
+    """Classifies a skill into a clean domain category using custom taxonomy rules first, then built-in rules."""
     haystack = " ".join([slug or "", name or "", description or "", " ".join(tools or [])]).lower()
+    for dom in custom_domains or []:
+        if not isinstance(dom, dict):
+            continue
+        ckey = str(dom.get("key") or "").strip().lower()
+        kws = dom.get("keywords") or []
+        if not ckey or not kws:
+            continue
+        for kw in kws:
+            kw_s = str(kw).strip().lower()
+            if kw_s and re.search(rf"\b{re.escape(kw_s)}\b", haystack):
+                return ckey
     for cat_key, patterns in CATEGORY_RULES:
         if any(re.search(pat, haystack) for pat in patterns):
             return cat_key
@@ -896,6 +914,315 @@ def publish_skill_to_gcp(
             }
 
     return results
+
+
+def _resolve_ar_skill_resource(project: str, location: str, skill_resource: str) -> str:
+    res = (skill_resource or "").strip().lstrip("/")
+    if not res:
+        raise ValueError("Agent Registry `skill_resource` or slug is required.")
+    if res.startswith("projects/") and "/skills/" in res:
+        return res
+    loc = (location or "global").strip()
+    if not project:
+        raise ValueError("GCP Project ID is required.")
+    tail = res if res.startswith("private-") else f"private-{_normalize_ar_skill_id(res)}"
+    return f"projects/{project}/locations/{loc}/skills/{tail}"
+
+
+def list_agent_registry_revisions(
+    project: str,
+    location: str,
+    skill_resource: str,
+) -> dict[str, Any]:
+    """Lists all immutable revisions and current defaultRevision / state of an Agent Registry skill."""
+    import requests  # type: ignore
+
+    resource = _resolve_ar_skill_resource(project, location, skill_resource)
+    token = _get_gcp_access_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Goog-User-Project": project,
+    }
+
+    r_skill = requests.get(f"{AR_BASE}/{resource}", headers=headers, timeout=15)
+    if not r_skill.ok:
+        raise RuntimeError(f"Agent Registry skill lookup failed (HTTP {r_skill.status_code}): {r_skill.text[:250]}")
+    skill_obj = r_skill.json()
+    default_rev = str(skill_obj.get("defaultRevision") or "")
+
+    r_revs = requests.get(f"{AR_BASE}/{resource}/revisions?pageSize=100", headers=headers, timeout=20)
+    if not r_revs.ok:
+        raise RuntimeError(f"Agent Registry revisions list failed (HTTP {r_revs.status_code}): {r_revs.text[:250]}")
+    raw_revs = r_revs.json().get("skillRevisions") or r_revs.json().get("revisions") or []
+
+    revisions: list[dict[str, Any]] = []
+    for rv in raw_revs:
+        rname = str(rv.get("name") or "")
+        rid = rname.split("/")[-1] if rname else ""
+        revisions.append(
+            {
+                "name": rname,
+                "revision_id": rid,
+                "is_default": bool(default_rev and rname == default_rev),
+                "create_time": str(rv.get("createTime") or ""),
+                "update_time": str(rv.get("updateTime") or ""),
+                "scan_state": str((rv.get("scanResult") or {}).get("scanState") or "SCAN_STATE_UNSPECIFIED"),
+                "state": str(rv.get("state") or ""),
+            }
+        )
+    revisions.sort(key=lambda x: (not x["is_default"], x["create_time"]), reverse=False)
+    return {
+        "resource": resource,
+        "display_name": str(skill_obj.get("displayName") or resource.split("/")[-1]),
+        "state": str(skill_obj.get("state") or "STATE_ACTIVE"),
+        "target_state": str(skill_obj.get("targetState") or ""),
+        "default_revision": default_rev,
+        "revisions": revisions,
+    }
+
+
+def _fetch_ar_revision_skill_md(project: str, rev_resource: str, headers: dict[str, str]) -> str:
+    import requests  # type: ignore
+
+    dl_url = f"{AR_BASE}/{rev_resource.lstrip('/')}?alt=media"
+    resp = requests.get(dl_url, headers=headers, timeout=25)
+    if not resp.ok:
+        raise RuntimeError(f"Failed to download revision `{rev_resource}` (HTTP {resp.status_code}): {resp.text[:200]}")
+    extracted = _extract_zip_payload(resp.content, fallback_slug="revision")
+    if not extracted:
+        raise ValueError(f"Revision archive `{rev_resource}` does not contain a `SKILL.md` file.")
+    return str(extracted["raw"])
+
+
+def diff_agent_registry_revisions(
+    project: str,
+    location: str,
+    skill_resource: str,
+    rev_a: str,
+    rev_b: str,
+) -> dict[str, Any]:
+    """Downloads two Agent Registry skill revisions and returns a unified diff of `SKILL.md`."""
+    resource = _resolve_ar_skill_resource(project, location, skill_resource)
+    token = _get_gcp_access_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Goog-User-Project": project,
+    }
+
+    res_a = rev_a if "/revisions/" in rev_a else f"{resource}/revisions/{rev_a.strip()}"
+    res_b = rev_b if "/revisions/" in rev_b else f"{resource}/revisions/{rev_b.strip()}"
+    md_a = _fetch_ar_revision_skill_md(project, res_a, headers)
+    md_b = _fetch_ar_revision_skill_md(project, res_b, headers)
+
+    lbl_a = res_a.split("/")[-1]
+    lbl_b = res_b.split("/")[-1]
+    diff_lines = list(
+        difflib.unified_diff(
+            md_a.splitlines(keepends=True),
+            md_b.splitlines(keepends=True),
+            fromfile=f"{lbl_a}/SKILL.md",
+            tofile=f"{lbl_b}/SKILL.md",
+            n=3,
+        )
+    )
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    return {
+        "resource": resource,
+        "rev_a": res_a,
+        "rev_b": res_b,
+        "changed": bool(diff_lines),
+        "added_lines": added,
+        "removed_lines": removed,
+        "diff_text": "".join(diff_lines) if diff_lines else "(No textual differences between selected revisions)",
+    }
+
+
+def rollback_agent_registry_revision(
+    project: str,
+    location: str,
+    skill_resource: str,
+    target_revision: str,
+) -> dict[str, Any]:
+    """Rolls back an Agent Registry skill's `defaultRevision` pointer to an earlier immutable revision."""
+    import requests  # type: ignore
+
+    resource = _resolve_ar_skill_resource(project, location, skill_resource)
+    rev_res = target_revision.strip()
+    if not rev_res:
+        raise ValueError("`target_revision` is required for rollback.")
+    if "/revisions/" not in rev_res:
+        rev_res = f"{resource}/revisions/{rev_res}"
+
+    token = _get_gcp_access_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "X-Goog-User-Project": project,
+    }
+    resp = requests.patch(
+        f"{AR_BASE}/{resource}?updateMask=defaultRevision",
+        headers=headers,
+        json={"defaultRevision": rev_res},
+        timeout=20,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Agent Registry rollback failed (HTTP {resp.status_code}): {resp.text[:300]}")
+    return {
+        "status": "rolled_back",
+        "resource": resource,
+        "default_revision": rev_res,
+        "revision_id": rev_res.split("/")[-1],
+    }
+
+
+def set_agent_registry_skill_state(
+    project: str,
+    location: str,
+    skill_resource: str,
+    target_state: str,
+) -> dict[str, Any]:
+    """Updates an Agent Registry skill lifecycle target state (`ACTIVE`, `DISABLED`, `DEPRECATED`, `DECOMMISSIONED`)."""
+    import requests  # type: ignore
+
+    resource = _resolve_ar_skill_resource(project, location, skill_resource)
+    raw_st = (target_state or "").strip().upper()
+    state_map = {
+        "ACTIVE": "TARGET_STATE_ACTIVE",
+        "TARGET_STATE_ACTIVE": "TARGET_STATE_ACTIVE",
+        "DISABLED": "TARGET_STATE_DISABLED",
+        "TARGET_STATE_DISABLED": "TARGET_STATE_DISABLED",
+        "DEPRECATED": "TARGET_STATE_DEPRECATED",
+        "TARGET_STATE_DEPRECATED": "TARGET_STATE_DEPRECATED",
+        "DECOMMISSIONED": "TARGET_STATE_DECOMMISSIONED",
+        "TARGET_STATE_DECOMMISSIONED": "TARGET_STATE_DECOMMISSIONED",
+    }
+    norm_state = state_map.get(raw_st)
+    if not norm_state:
+        raise ValueError("`target_state` must be ACTIVE, DISABLED, DEPRECATED, or DECOMMISSIONED.")
+
+    token = _get_gcp_access_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "X-Goog-User-Project": project,
+    }
+    resp = requests.patch(
+        f"{AR_BASE}/{resource}?updateMask=targetState",
+        headers=headers,
+        json={"targetState": norm_state},
+        timeout=20,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Agent Registry state update failed (HTTP {resp.status_code}): {resp.text[:300]}")
+    return {
+        "status": "state_updated",
+        "resource": resource,
+        "target_state": norm_state,
+    }
+
+
+def promote_skill_between_projects(
+    source_project: str,
+    source_location: str,
+    target_project: str,
+    target_location: str,
+    slug: str,
+    description: str,
+    skill_md_text: str,
+    zip_bytes: bytes,
+    target_mode: str = "agent_registry",
+    target_engine_id: str = "global-gemini-enterprise",
+    sharing_scope: str = "ALL_USERS",
+) -> dict[str, Any]:
+    """Promotes a validated skill bundle across environments (e.g. dev -> staging -> prod GCP projects)."""
+    if not target_project:
+        raise ValueError("Target GCP Project ID is required for environment promotion.")
+    pub_res = publish_skill_to_gcp(
+        target=target_mode,
+        project=target_project,
+        location=target_location or "global",
+        slug=slug,
+        description=description,
+        skill_md_text=skill_md_text,
+        zip_bytes=zip_bytes,
+        engine_id=target_engine_id,
+        sharing_scope=sharing_scope,
+        existing_registry_resource="",
+    )
+    return {
+        "status": "promoted",
+        "source_project": source_project or "workspace",
+        "source_location": source_location or "global",
+        "target_project": target_project,
+        "target_location": target_location or "global",
+        "slug": slug,
+        "publish_result": pub_res,
+    }
+
+
+def discover_gcp_mcp_tools(project: str, location: str = "global") -> dict[str, Any]:
+    """Probes Google Cloud Agent Registry for registered MCP servers and tool identifiers."""
+    import requests  # type: ignore
+
+    if not project:
+        raise ValueError("GCP Project ID is required to discover registered MCP tools.")
+    token = _get_gcp_access_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Goog-User-Project": project,
+    }
+    loc = (location or "global").strip()
+    base = f"{AR_BASE}/projects/{urllib.parse.quote(project)}/locations/{urllib.parse.quote(loc)}"
+
+    discovered: list[dict[str, str]] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+
+    for endpoint, list_key in (("mcpServers", "mcpServers"), ("tools", "tools")):
+        try:
+            r = requests.get(f"{base}/{endpoint}?pageSize=100", headers=headers, timeout=15)
+            if r.status_code in (403, 404):
+                warnings.append(f"Agent Registry `{endpoint}` returned HTTP {r.status_code}")
+                continue
+            r.raise_for_status()
+            items = r.json().get(list_key) or []
+            for item in items:
+                srv_name = str(item.get("displayName") or str(item.get("name") or "").split("/")[-1]).strip()
+                nested_tools = item.get("tools") if isinstance(item.get("tools"), list) else []
+                if nested_tools:
+                    for nt in nested_tools:
+                        tname = str(nt.get("name") or nt.get("displayName") or "").strip()
+                        if tname and tname not in seen:
+                            seen.add(tname)
+                            discovered.append(
+                                {
+                                    "name": tname,
+                                    "server": srv_name or "gcp-agent-registry",
+                                    "risk": "read",
+                                    "description": str(nt.get("description") or "")[:140],
+                                }
+                            )
+                elif srv_name and srv_name not in seen:
+                    seen.add(srv_name)
+                    discovered.append(
+                        {
+                            "name": srv_name,
+                            "server": f"agent-registry/{endpoint}",
+                            "risk": "read",
+                            "description": str(item.get("description") or "")[:140],
+                        }
+                    )
+        except Exception as exc:
+            warnings.append(f"Agent Registry `{endpoint}` probe failed: {exc}")
+
+    return {
+        "project": project,
+        "location": loc,
+        "discovered_count": len(discovered),
+        "tools": discovered,
+        "warnings": warnings,
+    }
 
 
 def ingest_uploaded_payload(
