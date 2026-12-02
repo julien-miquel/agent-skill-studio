@@ -944,18 +944,21 @@ def verify_skill_zip_signature(
     if expected_entries and actual_entries != expected_entries:
         errors.append("Internal `.zip` file manifest differs from signed attestation.")
 
-    hmac_block = (attestation.get("signatures") or {}).get("hmac_sha256")
+    secret = (hmac_secret or os.environ.get("SKILL_STUDIO_SIGNING_SECRET", "")).strip()
+    signatures = attestation.get("signatures") if isinstance(attestation.get("signatures"), dict) else {}
+    hmac_block = signatures.get("hmac_sha256") if isinstance(signatures.get("hmac_sha256"), dict) else None
     hmac_verified = False
-    if hmac_block:
-        secret = (hmac_secret or os.environ.get("SKILL_STUDIO_SIGNING_SECRET", "")).strip()
-        if not secret:
-            errors.append("Attestation includes HMAC-SHA256 signature, but no signing secret was provided for verification.")
+    if secret:
+        if not hmac_block or not hmac_block.get("signature"):
+            errors.append("HMAC secret was provided for verification, but attestation is missing HMAC-SHA256 signature.")
         else:
             expected_sig = hmac.new(secret.encode("utf-8"), zip_bytes, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(expected_sig, str(hmac_block.get("signature") or "")):
                 errors.append("HMAC-SHA256 cryptographic signature verification failed.")
             else:
                 hmac_verified = True
+    elif hmac_block:
+        errors.append("Attestation includes HMAC-SHA256 signature, but no signing secret was provided for verification.")
 
     return {
         "verified": len(errors) == 0,
