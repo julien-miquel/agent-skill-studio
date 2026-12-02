@@ -5,6 +5,11 @@ __pycache__/
 .github/
 assets/
 tests/
+.cache/
+.agents/
+knowledge/
+tasks/
+marketing/
 *.mp4
 *.mov
 *.png

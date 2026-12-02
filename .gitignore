@@ -10,6 +10,7 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.cache/
 
 # Environment & Secrets
 .env
@@ -26,6 +27,8 @@ Thumbs.db
 *.swp
 *.swo
 
-# Scratch exports
+# Scratch exports & local tooling
 *.html
 !examples/**/*.html
+.cm_project
+marketing/
