@@ -1431,6 +1431,38 @@ class PortalHandler(BaseHTTPRequestHandler):
             type(self)._apply_custom_taxonomy_to_catalog()
             type(self)._ensure_index()
 
+    def _resolve_allowed_skills_dir(self, dir_raw: str) -> pathlib.Path:
+        allowed_roots: list[pathlib.Path] = []
+        if self.skills_dir is not None:
+            allowed_roots.append(pathlib.Path(self.skills_dir).resolve())
+        default_dir = _default_skills_dir()
+        if default_dir:
+            d_path = pathlib.Path(default_dir).resolve()
+            if d_path.is_dir() and d_path not in allowed_roots:
+                allowed_roots.append(d_path)
+        repo_examples = (pathlib.Path(__file__).resolve().parent.parent / "examples").resolve()
+        if repo_examples.is_dir() and repo_examples not in allowed_roots:
+            allowed_roots.append(repo_examples)
+
+        if not allowed_roots:
+            raise ValueError("Local skills directory is not configured on this server.")
+
+        raw_path = pathlib.Path(dir_raw)
+        if not raw_path.is_absolute() and self.skills_dir:
+            cand = (pathlib.Path(self.skills_dir) / raw_path).expanduser().resolve()
+            if cand.is_dir() or not raw_path.expanduser().resolve().is_dir():
+                target_path = cand
+            else:
+                target_path = raw_path.expanduser().resolve()
+        else:
+            target_path = raw_path.expanduser().resolve()
+
+        if not any(target_path == root or target_path.is_relative_to(root) for root in allowed_roots):
+            raise ValueError("Target path is outside the allowed skills directory")
+        if not target_path.is_dir():
+            raise ValueError(f"Directory not found on server: '{dir_raw}'")
+        return target_path
+
     def _read_json_body(self, max_bytes: int = 12_000_000) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > max_bytes:
@@ -1998,9 +2030,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     dir_raw = str(payload.get("skills_dir") or (str(self.skills_dir) if self.skills_dir else "")).strip()
                     if not dir_raw:
                         raise ValueError("Local skills directory path is required.")
-                    target_path = pathlib.Path(dir_raw).expanduser().resolve()
-                    if not target_path.is_dir():
-                        raise ValueError(f"Directory not found on server: '{target_path}'")
+                    target_path = self._resolve_allowed_skills_dir(dir_raw)
                     skills = load_skills_from_directory(target_path, source_label=f"Local · {target_path.name}")
                     if category and category != "all":
                         skills = [s for s in skills if s.get("category") == category]

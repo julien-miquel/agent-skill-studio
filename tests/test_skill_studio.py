@@ -423,6 +423,12 @@ class AgentSkillStudioTest(unittest.TestCase):
                 conn_data = json.loads(raw)
                 self.assertEqual(len(conn_data["skills"]), 3)
 
+                # 6b. Reject path traversal in local connector
+                for bad_dir in ["/root", "/etc", "../../../var", "..", "../../etc/passwd"]:
+                    st_bad, raw_bad = req("POST", "/api/sources/connect", {"source": "local", "skills_dir": bad_dir})
+                    self.assertEqual(st_bad, 400)
+                    self.assertIn("outside the allowed skills directory", json.loads(raw_bad).get("error", ""))
+
                 # 7. SSRF protection rejects metadata IP & non-HTTPS URLs on /api/import/url
                 st, _ = req("POST", "/api/import/url", {"url": "http://169.254.169.254/computeMetadata/v1/"})
                 self.assertEqual(st, 400)
@@ -1805,6 +1811,42 @@ class AgentSkillStudioTest(unittest.TestCase):
             self.assertEqual(bad_lint["status"], "FAIL")
             self.assertTrue(any("broken `related_files`" in e for e in bad_lint["errors"]))
             self.assertTrue(any("out of sync" in e for e in bad_lint["errors"]))
+
+    def test_local_source_connect_path_traversal_validation(self) -> None:
+        class DirectMockHandler(app.PortalHandler):
+            def __init__(self, method: str, path: str, body: dict | None = None) -> None:
+                self.command = method
+                self.path = path
+                self.requestline = f"{method} {path} HTTP/1.1"
+                self.request_version = "HTTP/1.1"
+                self.close_connection = True
+                body_bytes = json.dumps(body).encode("utf-8") if body is not None else b""
+                self.rfile = io.BytesIO(body_bytes)
+                self.wfile = io.BytesIO()
+                self.headers = {"Content-Length": str(len(body_bytes)), "Content-Type": "application/json"}
+                if method == "POST":
+                    self.do_POST()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            DirectMockHandler.skills_dir = tmp_path
+
+            for bad_path in ["/root", "/etc", "../../../var", "..", "../../etc/passwd"]:
+                h = DirectMockHandler("POST", "/api/sources/connect", {"source": "local", "skills_dir": bad_path})
+                resp = h.wfile.getvalue().decode("utf-8")
+                self.assertIn("400 Bad Request", resp)
+                self.assertIn("outside the allowed skills directory", resp)
+
+            # Valid allowed examples directory
+            h_ok = DirectMockHandler("POST", "/api/sources/connect", {"source": "local", "skills_dir": str(REPO_ROOT / "examples")})
+            resp_ok = h_ok.wfile.getvalue().decode("utf-8")
+            self.assertIn("200 OK", resp_ok)
+
+            # Nonexistent subdirectory inside allowed directory
+            h_missing = DirectMockHandler("POST", "/api/sources/connect", {"source": "local", "skills_dir": "nonexistent_sub"})
+            resp_missing = h_missing.wfile.getvalue().decode("utf-8")
+            self.assertIn("400 Bad Request", resp_missing)
+            self.assertIn("Directory not found on server: 'nonexistent_sub'", resp_missing)
 
 
 if __name__ == "__main__":
