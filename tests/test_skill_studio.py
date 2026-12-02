@@ -320,6 +320,9 @@ class AgentSkillStudioTest(unittest.TestCase):
             app.PortalHandler.source_mode = "local"
             app.PortalHandler.catalog = app.load_skills_from_directory(tmp_dir)
             app.PortalHandler.portal_title = "Studio CRUD Test"
+            from cryptography.hazmat.primitives.asymmetric import ec
+            test_iap_priv = ec.generate_private_key(ec.SECP256R1())
+            app.PortalHandler.iap_public_key = test_iap_priv.public_key()
 
             server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.PortalHandler)
             port = server.server_address[1]
@@ -339,13 +342,31 @@ class AgentSkillStudioTest(unittest.TestCase):
                     return resp.status, data
 
                 # 1. Capabilities + IAP header extraction
-                st, raw = req("GET", "/api/capabilities", extra_headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:alice@example.com"})
+                alice_jwt = app.create_test_iap_jwt("alice@example.com", test_iap_priv)
+                st, raw = req(
+                    "GET",
+                    "/api/capabilities",
+                    extra_headers={
+                        "X-Goog-Authenticated-User-Email": "accounts.google.com:alice@example.com",
+                        "X-Goog-IAP-JWT-Assertion": alice_jwt,
+                    },
+                )
                 self.assertEqual(st, 200)
                 caps = json.loads(raw)
                 self.assertTrue(caps["writable"])
                 self.assertEqual(caps["iap_user"], "alice@example.com")
                 self.assertIn("agent_registry", caps["connectors"])
                 self.assertIn("skills_store", caps["connectors"])
+
+                # 1b. Unverified spoofed IAP email header without cryptographic JWT assertion must not authenticate
+                st_sp, raw_sp = req(
+                    "GET",
+                    "/api/capabilities",
+                    extra_headers={"X-Goog-Authenticated-User-Email": "accounts.google.com:spoofed@example.com"},
+                )
+                self.assertEqual(st_sp, 200)
+                caps_sp = json.loads(raw_sp)
+                self.assertEqual(caps_sp["iap_user"], "")
 
                 # 2. Validate DAG rejects cycle with 422
                 st, raw = req(
@@ -470,6 +491,7 @@ class AgentSkillStudioTest(unittest.TestCase):
                 server.server_close()
                 app.PortalHandler.writable = False
                 app.PortalHandler.skills_dir = None
+                app.PortalHandler.iap_public_key = None
 
     def test_connectors_regional_routing_github_normalization_and_categories(self) -> None:
         import connectors
@@ -901,6 +923,9 @@ class AgentSkillStudioTest(unittest.TestCase):
             app.PortalHandler.skills_dir = None
             app.PortalHandler.skillops_store = app.SkillOpsStore(db_path=db_file)
             app.PortalHandler._index_sig = (-1, ())
+            from cryptography.hazmat.primitives.asymmetric import ec
+            test_iap_priv = ec.generate_private_key(ec.SECP256R1())
+            app.PortalHandler.iap_public_key = test_iap_priv.public_key()
 
             server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.PortalHandler)
             port = server.server_address[1]
@@ -919,6 +944,7 @@ class AgentSkillStudioTest(unittest.TestCase):
                     r.add_header("Content-Type", "application/json")
                 if iap_email:
                     r.add_header("X-Goog-Authenticated-User-Email", f"accounts.google.com:{iap_email}")
+                    r.add_header("X-Goog-IAP-JWT-Assertion", app.create_test_iap_jwt(iap_email, test_iap_priv))
                 try:
                     with urllib.request.urlopen(r, timeout=5) as resp:
                         return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -989,6 +1015,18 @@ class AgentSkillStudioTest(unittest.TestCase):
                     },
                 )
                 self.assertEqual(st, 200, msg=rbac_saved)
+
+                # 4b. Security: spoofed header without valid JWT assertion is rejected with 403
+                data_spoof = json.dumps({"enforce_rbac": False}).encode("utf-8")
+                r_spoof = urllib.request.Request(f"http://127.0.0.1:{port}/api/rbac", data=data_spoof, method="POST")
+                r_spoof.add_header("Content-Type", "application/json")
+                r_spoof.add_header("X-Goog-Authenticated-User-Email", "accounts.google.com:admin@acme.io")
+                try:
+                    with urllib.request.urlopen(r_spoof, timeout=5) as resp:
+                        code_spoof = resp.status
+                except urllib.error.HTTPError as err:
+                    code_spoof = err.code
+                self.assertEqual(code_spoof, 403)
 
                 # Viewer is blocked from creating an approval request (403)
                 st, deny_v = req(
@@ -1109,6 +1147,7 @@ class AgentSkillStudioTest(unittest.TestCase):
                 app.PortalHandler.skillops_store = None
                 app.PortalHandler.catalog = list(catalog)
                 app.PortalHandler._index_sig = (-1, ())
+                app.PortalHandler.iap_public_key = None
 
     def test_skillops_ui_zero_cdn_accessible_tabs_responsive_tables_and_valid_js(self) -> None:
         catalog = app.load_skills_from_directory(REPO_ROOT / "examples")
@@ -1847,6 +1886,139 @@ class AgentSkillStudioTest(unittest.TestCase):
             resp_missing = h_missing.wfile.getvalue().decode("utf-8")
             self.assertIn("400 Bad Request", resp_missing)
             self.assertIn("Directory not found on server: 'nonexistent_sub'", resp_missing)
+
+    def test_iap_jwt_authentication_and_spoofing_protection(self) -> None:
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pub = priv.public_key()
+        untrusted_priv = ec.generate_private_key(ec.SECP256R1())
+
+        class DirectMockHandler(app.PortalHandler):
+            def __init__(self, method: str, path: str, body: dict | None = None, extra_headers: dict[str, str] | None = None) -> None:
+                self.command = method
+                self.path = path
+                self.requestline = f"{method} {path} HTTP/1.1"
+                self.request_version = "HTTP/1.1"
+                self.close_connection = True
+                body_bytes = json.dumps(body).encode("utf-8") if body is not None else b""
+                self.rfile = io.BytesIO(body_bytes)
+                self.wfile = io.BytesIO()
+                self.headers = {"Content-Length": str(len(body_bytes)), "Content-Type": "application/json"}
+                if extra_headers:
+                    self.headers.update(extra_headers)
+                if method == "POST":
+                    self.do_POST()
+                elif method == "GET":
+                    self.do_GET()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = pathlib.Path(tmp) / "rbac_sec.db"
+            store = app.SkillOpsStore(db_path=db)
+            store.save_rbac_config({
+                "enforce_rbac": True,
+                "admins": ["admin@acme.io"],
+                "authors": ["author@acme.io"],
+                "default_role": "viewer",
+            })
+            DirectMockHandler.skillops_store = store
+            DirectMockHandler.iap_public_key = pub
+
+            try:
+                # 1. Spoofed X-Goog-Authenticated-User-Email header without JWT is rejected (403)
+                h1 = DirectMockHandler(
+                    "POST",
+                    "/api/rbac",
+                    {"enforce_rbac": False},
+                    {"X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io"},
+                )
+                resp1 = h1.wfile.getvalue().decode("utf-8")
+                self.assertIn("403 Forbidden", resp1)
+                self.assertIn("RBAC denied", resp1)
+
+                # 2. Forged JWT signed with untrusted private key is rejected (403)
+                forged_jwt = app.create_test_iap_jwt("admin@acme.io", untrusted_priv)
+                h2 = DirectMockHandler(
+                    "POST",
+                    "/api/rbac",
+                    {"enforce_rbac": False},
+                    {
+                        "X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io",
+                        "X-Goog-IAP-JWT-Assertion": forged_jwt,
+                    },
+                )
+                resp2 = h2.wfile.getvalue().decode("utf-8")
+                self.assertIn("403 Forbidden", resp2)
+
+                # 3. Expired JWT is rejected (403)
+                expired_jwt = app.create_test_iap_jwt("admin@acme.io", priv, expires_in=-10)
+                h3 = DirectMockHandler(
+                    "POST",
+                    "/api/rbac",
+                    {"enforce_rbac": False},
+                    {
+                        "X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io",
+                        "X-Goog-IAP-JWT-Assertion": expired_jwt,
+                    },
+                )
+                resp3 = h3.wfile.getvalue().decode("utf-8")
+                self.assertIn("403 Forbidden", resp3)
+
+                # 4. Mismatch between header email and JWT email is rejected (403)
+                alice_jwt = app.create_test_iap_jwt("alice@acme.io", priv)
+                h4 = DirectMockHandler(
+                    "POST",
+                    "/api/rbac",
+                    {"enforce_rbac": False},
+                    {
+                        "X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io",
+                        "X-Goog-IAP-JWT-Assertion": alice_jwt,
+                    },
+                )
+                resp4 = h4.wfile.getvalue().decode("utf-8")
+                self.assertIn("403 Forbidden", resp4)
+
+                # 5. Valid signed JWT assertion is accepted and grants admin role (200)
+                valid_jwt = app.create_test_iap_jwt("admin@acme.io", priv)
+                h5 = DirectMockHandler(
+                    "POST",
+                    "/api/rbac",
+                    {"enforce_rbac": True},
+                    {
+                        "X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io",
+                        "X-Goog-IAP-JWT-Assertion": valid_jwt,
+                    },
+                )
+                resp5 = h5.wfile.getvalue().decode("utf-8")
+                self.assertIn("200 OK", resp5)
+
+                # 6. Capabilities endpoint with valid JWT reflects authenticated user
+                h6 = DirectMockHandler(
+                    "GET",
+                    "/api/capabilities",
+                    None,
+                    {
+                        "X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io",
+                        "X-Goog-IAP-JWT-Assertion": valid_jwt,
+                    },
+                )
+                resp6 = h6.wfile.getvalue().decode("utf-8")
+                self.assertIn("200 OK", resp6)
+                self.assertIn('"iap_user": "admin@acme.io"', resp6)
+
+                # 7. Capabilities endpoint with unverified spoofed header leaves iap_user empty
+                h7 = DirectMockHandler(
+                    "GET",
+                    "/api/capabilities",
+                    None,
+                    {"X-Goog-Authenticated-User-Email": "accounts.google.com:admin@acme.io"},
+                )
+                resp7 = h7.wfile.getvalue().decode("utf-8")
+                self.assertIn("200 OK", resp7)
+                self.assertIn('"iap_user": ""', resp7)
+            finally:
+                DirectMockHandler.iap_public_key = None
+                DirectMockHandler.skillops_store = None
 
 
 if __name__ == "__main__":

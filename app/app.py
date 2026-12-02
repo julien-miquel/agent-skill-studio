@@ -25,10 +25,23 @@ import pathlib
 import re
 import sys
 import threading
+import time
 import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+try:
+    import jwt as _pyjwt
+except ImportError:
+    _pyjwt = None
+
+try:
+    from google.auth.transport import requests as _google_requests
+    from google.oauth2 import id_token as _google_id_token
+except ImportError:
+    _google_requests = None
+    _google_id_token = None
 
 _APP_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _APP_DIR not in sys.path:
@@ -1301,6 +1314,117 @@ def render_portal_html(
     )
 
 
+_IAP_ISSUER = "https://cloud.google.com/iap"
+_IAP_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
+
+
+def verify_iap_jwt(
+    token: str,
+    expected_audience: str | None = None,
+    certs_url: str | None = None,
+    public_key: Any = None,
+) -> dict[str, Any] | None:
+    """Verifies a Google Cloud IAP cryptographically signed JWT assertion.
+
+    Validates signature using Google public keys (or an explicit public_key/certs_url),
+    issuer ('https://cloud.google.com/iap'), expiration, and optional audience.
+    Returns the decoded token payload on success, or None on verification failure.
+    """
+    if not token or not isinstance(token, str):
+        return None
+    token = token.strip()
+    if not token:
+        return None
+
+    target_certs = certs_url or os.environ.get("IAP_CERTS_URL", _IAP_CERTS_URL)
+    aud = expected_audience or os.environ.get("IAP_AUDIENCE") or None
+
+    # 1. If an explicit public key / certificate is provided (e.g. for testing or configured key), verify directly
+    if public_key is not None and _pyjwt is not None:
+        try:
+            options: dict[str, Any] = {"verify_signature": True, "verify_exp": True, "verify_iat": True}
+            if aud:
+                options["verify_aud"] = True
+            else:
+                options["verify_aud"] = False
+            payload = _pyjwt.decode(
+                token,
+                public_key,
+                algorithms=["ES256", "RS256", "HS256"],
+                issuer=_IAP_ISSUER,
+                audience=aud if aud else None,
+                options=options,
+            )
+            return dict(payload)
+        except Exception:
+            return None
+
+    # 2. Verify using google-auth id_token if available
+    if _google_id_token is not None and _google_requests is not None:
+        try:
+            req = _google_requests.Request()
+            decoded = _google_id_token.verify_token(
+                token,
+                req,
+                audience=aud,
+                certs_url=target_certs,
+            )
+            iss = str(decoded.get("iss") or "")
+            if iss not in (_IAP_ISSUER, "cloud.google.com/iap"):
+                return None
+            return dict(decoded)
+        except Exception:
+            pass
+
+    # 3. Fallback to PyJWKClient using target_certs JWK URL
+    if _pyjwt is not None:
+        try:
+            jwks_client = _pyjwt.PyJWKClient(target_certs, cache_jwk_set=True, lifespan=3600)
+            signing_key = jwks_client.get_signing_key_from_jwt(token)
+            options = {"verify_signature": True, "verify_exp": True, "verify_iat": True}
+            if aud:
+                options["verify_aud"] = True
+            else:
+                options["verify_aud"] = False
+            payload = _pyjwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["ES256", "RS256"],
+                issuer=_IAP_ISSUER,
+                audience=aud if aud else None,
+                options=options,
+            )
+            return dict(payload)
+        except Exception:
+            pass
+
+    return None
+
+
+def create_test_iap_jwt(
+    email: str,
+    private_key: Any,
+    sub: str = "",
+    audience: str = "",
+    expires_in: int = 3600,
+    algorithm: str = "ES256",
+) -> str:
+    """Helper to create a signed test IAP JWT for unit/integration testing."""
+    if _pyjwt is None:
+        raise RuntimeError("PyJWT is required to generate test IAP JWTs")
+    now = int(time.time())
+    payload: dict[str, Any] = {
+        "iss": _IAP_ISSUER,
+        "sub": sub or f"accounts.google.com:{email}",
+        "email": email,
+        "iat": now,
+        "exp": now + expires_in,
+    }
+    if audience:
+        payload["aud"] = audience
+    return _pyjwt.encode(payload, private_key, algorithm=algorithm)
+
+
 class PortalHandler(BaseHTTPRequestHandler):
     catalog: list[dict[str, Any]] = []
     portal_title: str = "Skill Studio"
@@ -1315,6 +1439,8 @@ class PortalHandler(BaseHTTPRequestHandler):
     firestore_database: str = os.environ.get("FIRESTORE_DATABASE", "(default)")
     skillops_store: SkillOpsStore | FirestoreSkillOpsStore | None = None
     catalog_index: CatalogIndex = CatalogIndex()
+    iap_public_key: Any = None
+    iap_audience: str | None = None
     _index_sig: tuple[int, tuple[str, ...]] = (-1, ())
     _lock = threading.Lock()
 
@@ -1366,10 +1492,30 @@ class PortalHandler(BaseHTTPRequestHandler):
         cls._index_sig = (-1, ())
 
     def _get_iap_user(self) -> str:
-        raw = str(self.headers.get("X-Goog-Authenticated-User-Email") or "").strip()
-        if ":" in raw:
-            return raw.split(":", 1)[1].strip()
-        return raw
+        jwt_token = str(self.headers.get("X-Goog-IAP-JWT-Assertion") or "").strip()
+        raw_email = str(self.headers.get("X-Goog-Authenticated-User-Email") or "").strip()
+        if ":" in raw_email:
+            raw_email = raw_email.split(":", 1)[1].strip()
+
+        # Reject unverified identity if no cryptographic JWT assertion is present
+        if not jwt_token:
+            return ""
+
+        pub_key = getattr(type(self), "iap_public_key", None)
+        aud = getattr(type(self), "iap_audience", None) or os.environ.get("IAP_AUDIENCE") or self.default_project or None
+        payload = verify_iap_jwt(jwt_token, expected_audience=aud, public_key=pub_key)
+        if not payload:
+            return ""
+
+        verified_email = str(payload.get("email") or "").strip()
+        if not verified_email:
+            return ""
+
+        # Header email must match the cryptographically verified JWT payload email
+        if raw_email and raw_email.lower() != verified_email.lower():
+            return ""
+
+        return verified_email
 
     def _require_role(self, required_role: str, action: str, resource: str) -> tuple[bool, str, str]:
         actor = self._get_iap_user()
