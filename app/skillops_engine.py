@@ -1654,8 +1654,28 @@ class SkillOpsStore:
                     agent_id TEXT DEFAULT '',
                     source TEXT DEFAULT 'api'
                 );
+                CREATE TABLE IF NOT EXISTS change_requests (
+                    id TEXT PRIMARY KEY,
+                    skill_id TEXT NOT NULL,
+                    from_version TEXT DEFAULT '',
+                    to_version TEXT DEFAULT '',
+                    bump_type TEXT DEFAULT 'PATCH',
+                    git_commit TEXT DEFAULT '',
+                    git_tag TEXT DEFAULT '',
+                    summary TEXT NOT NULL,
+                    impact_json TEXT NOT NULL,
+                    hitl_regression INTEGER DEFAULT 0,
+                    approval_id TEXT DEFAULT '',
+                    status TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
+
+    def backend_info(self) -> dict[str, Any]:
+        return {"backend": "sqlite", "location": str(self.db_path), "ha_multi_replica": False}
 
     @staticmethod
     def _now_iso() -> str:
@@ -2028,3 +2048,105 @@ class SkillOpsStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM telemetry_events ORDER BY timestamp DESC LIMIT ?", (lim,)).fetchall()
         return [dict(r) for r in rows]
+
+    # --- Change Management (Git-Backed Skill Versions) ---
+    def create_change_request(
+        self,
+        skill_id: str,
+        summary: str,
+        author: str = "local-author",
+        from_version: str = "",
+        to_version: str = "",
+        bump_type: str = "PATCH",
+        git_commit: str = "",
+        git_tag: str = "",
+        impact: dict[str, Any] | None = None,
+        hitl_regression: bool = False,
+        approval_id: str = "",
+        status: str = "OPEN",
+    ) -> dict[str, Any]:
+        cr_id = f"CR-{time.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+        now = self._now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO change_requests "
+                "(id, skill_id, from_version, to_version, bump_type, git_commit, git_tag, summary, impact_json, hitl_regression, approval_id, status, author, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    cr_id,
+                    skill_id,
+                    from_version,
+                    to_version,
+                    bump_type.upper(),
+                    git_commit,
+                    git_tag,
+                    summary,
+                    json.dumps(impact or {}, ensure_ascii=False),
+                    1 if hitl_regression else 0,
+                    approval_id,
+                    status.upper(),
+                    author or "local-author",
+                    now,
+                    now,
+                ),
+            )
+        return self.get_change_request(cr_id) or {"id": cr_id, "status": status.upper()}
+
+    def get_change_request(self, cr_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM change_requests WHERE id = ?", (cr_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["hitl_regression"] = bool(d.get("hitl_regression"))
+            try:
+                d["impact"] = json.loads(d.pop("impact_json", "{}"))
+            except Exception:
+                d["impact"] = {}
+            return d
+
+    def list_change_requests(self, skill_id: str = "", status: str = "") -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if skill_id:
+                clauses.append("skill_id = ?")
+                params.append(skill_id)
+            if status:
+                clauses.append("status = ?")
+                params.append(status.upper())
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM change_requests {where} ORDER BY created_at DESC LIMIT 200",
+                tuple(params),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["hitl_regression"] = bool(d.get("hitl_regression"))
+            try:
+                d["impact"] = json.loads(d.pop("impact_json", "{}"))
+            except Exception:
+                d["impact"] = {}
+            out.append(d)
+        return out
+
+    def update_change_request(self, cr_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_change_request(cr_id)
+        if not cur:
+            raise KeyError(f"Change request '{cr_id}' not found.")
+        allowed_st = {"OPEN", "PENDING_APPROVAL", "APPROVED", "RELEASED", "ROLLED_BACK", "REJECTED"}
+        next_status = str(updates.get("status") or cur["status"]).strip().upper()
+        if next_status not in allowed_st:
+            raise ValueError(f"Invalid change request status: '{next_status}'")
+        next_commit = str(updates.get("git_commit") if "git_commit" in updates else cur.get("git_commit") or "")
+        next_tag = str(updates.get("git_tag") if "git_tag" in updates else cur.get("git_tag") or "")
+        next_apr = str(updates.get("approval_id") if "approval_id" in updates else cur.get("approval_id") or "")
+        now = self._now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE change_requests SET status = ?, git_commit = ?, git_tag = ?, approval_id = ?, updated_at = ? WHERE id = ?",
+                (next_status, next_commit, next_tag, next_apr, now, cr_id),
+            )
+        return self.get_change_request(cr_id) or cur
+

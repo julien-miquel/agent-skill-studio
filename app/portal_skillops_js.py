@@ -3,15 +3,16 @@
 Provides:
   - Accessible horizontal scrolling tablists (`focusgroup="tablist nomemory"` with
     roving-tabindex fallback and `IntersectionObserver` scroll-fade fallback)
-  - Multi-file companion editor (`SKILL.md` + `scripts/` + `references/` + `assets/`)
-    and static security scanner (`Files & Security` tab)
+  - Multi-file companion editor (`SKILL.md` + `scripts/` + `references/` + `assets/`),
+    static security scanner, SARIF v2.1.0 export, and `.zip` SHA-256/in-toto signing (`Files & Security` tab)
   - GitOps Pull Request / Merge Request dialog (GitHub & GitLab, with dry-run preview)
-  - Enterprise `SkillOps` workbench with 5 sub-tabs:
+  - Enterprise `SkillOps` workbench with 6 sub-tabs:
       1. Agent Skill Packs & Context Token Budget
-      2. Golden Eval Suite (Deterministic CI + Vertex AI Gemini semantic benchmark)
-      3. Agent Registry Revisions, Unified Diff, Rollback, Lifecycle State & Promotion
-      4. Runtime Telemetry & Zombie-Skill Analytics
-      5. IAP RBAC Policy, 4-Eyes Approval Queue, Custom Taxonomy / MCP Tool Registry & Audit Trail
+      2. Golden Eval Suite (Deterministic CI, Promptfoo YAML, OTLP Trace Promotion & Vertex AI Gemini)
+      3. Git Versions & Change Management (Commits, SemVer tags, semantic impact diff, HITL regression guard, Rollback, CRs)
+      4. Agent Registry Revisions, Unified Diff, Rollback, Lifecycle State & Promotion
+      5. Runtime Telemetry, OpenTelemetry (OTLP / OpenInference) Bridge & Zombie-Skill Analytics
+      6. IAP RBAC Policy, 4-Eyes Approval Queue, Storage Backend, Air-Gap/CSP Audit, Custom Taxonomy & Audit Trail
 """
 
 PORTAL_SKILLOPS_JS = r"""
@@ -146,16 +147,31 @@ PORTAL_SKILLOPS_JS = r"""
 
     function sevBadgeHtml(sev) {
       const u = String(sev || 'PASS').toUpperCase();
-      if (u === 'CRITICAL' || u === 'FAIL' || u === 'OVER_BUDGET' || u === 'HIGH_ERROR' || u === 'REJECTED') {
+      if (u === 'CRITICAL' || u === 'FAIL' || u === 'OVER_BUDGET' || u === 'HIGH_ERROR' || u === 'REJECTED' || u === 'MAJOR') {
         return `<span class="badge fail">${esc(u)}</span>`;
       }
-      if (u === 'HIGH' || u === 'WARN' || u === 'ZOMBIE' || u === 'HIGH_FRICTION' || u === 'PENDING') {
+      if (u === 'HIGH' || u === 'WARN' || u === 'ZOMBIE' || u === 'HIGH_FRICTION' || u === 'PENDING' || u === 'PENDING_APPROVAL' || u === 'ROLLBACK' || u === 'ROLLED_BACK') {
         return `<span class="badge warn">${esc(u)}</span>`;
       }
-      if (u === 'PASS' || u === 'OK' || u === 'HEALTHY' || u === 'APPROVED' || u === 'ACTIVE') {
+      if (u === 'PASS' || u === 'OK' || u === 'HEALTHY' || u === 'APPROVED' || u === 'ACTIVE' || u === 'RELEASED') {
         return `<span class="badge pass">${esc(u)}</span>`;
       }
+      if (u === 'MINOR' || u === 'PATCH' || u === 'OPEN') {
+        return `<span class="badge info">${esc(u)}</span>`;
+      }
       return `<span class="badge neutral">${esc(u)}</span>`;
+    }
+
+    function downloadTextArtifact(filename, text, mime = 'application/json') {
+      const blob = new Blob([text], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     /* ========= Tab 7: Multi-File Companion Editor & Security Gate ========= */
@@ -178,6 +194,7 @@ PORTAL_SKILLOPS_JS = r"""
       }
       const activeEntry = entries.find(e => e.path === selPath) || entries[0];
       const sec = STATE.securityCacheBySkill[s.id] || runOfflineSecurityCheckJS(s);
+      const att = STATE.attestationBySkill[s.id] || null;
       const byteCount = new TextEncoder().encode(activeEntry.content || '').length;
       const lineCount = (activeEntry.content || '').split('\n').length;
 
@@ -207,11 +224,13 @@ PORTAL_SKILLOPS_JS = r"""
         <div class="skillops-section">
           <div class="skillops-toolbar">
             <div>
-              <h3 class="skillops-h3">Multi-File Bundle Editor &amp; Static Security Gate</h3>
-              <p class="skillops-sub">Edit <code>SKILL.md</code> alongside companion <code>scripts/</code>, <code>references/</code>, and <code>assets/</code>, validate Python AST/SAST/secrets/prompt-injection, and commit directly to Git or Cloud.</p>
+              <h3 class="skillops-h3">Multi-File Bundle Editor, Static Security Gate, SARIF &amp; Signing</h3>
+              <p class="skillops-sub">Edit <code>SKILL.md</code> alongside companion <code>scripts/</code>, <code>references/</code>, and <code>assets/</code>, export SARIF v2.1.0 for GitHub Security / GitLab SAST, and sign <code>.zip</code> provenance attestations.</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="btn-secondary btn-sm" id="btn-run-sec-scan">Run Security Scan</button>
+              <button type="button" class="btn-secondary btn-sm" id="btn-export-sarif">Export SARIF 2.1.0</button>
+              <button type="button" class="btn-secondary btn-sm" id="btn-sign-zip">Sign &amp; Attest .zip</button>
               <button type="button" class="btn-cloud btn-sm" id="btn-files-open-pr">Open Git PR</button>
             </div>
           </div>
@@ -270,6 +289,20 @@ PORTAL_SKILLOPS_JS = r"""
               <span class="skillops-kpi-val" style="color:${(sec.critical_count + sec.high_count) > 0 ? 'var(--g-red)' : 'var(--g-green)'};">${sec.critical_count} crit · ${sec.high_count} high</span>
             </div>
           </div>
+
+          ${att ? `
+            <div class="skillops-card" style="margin-top:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                <div>
+                  <strong>Supply-Chain Bundle Attestation (in-toto / SHA-256)</strong>
+                  <div style="font-size:12px;color:var(--text-dim);margin-top:4px;">
+                    ZIP SHA-256: <code>${esc(att.sha256)}</code> · ${att.bytes} B · ${att.files_count} file(s) attested
+                    ${att.hmac_signed ? ' · <span class="badge pass">HMAC-SHA256 Signed</span>' : ''}
+                  </div>
+                </div>
+                <button type="button" class="btn-secondary btn-xs" id="btn-dl-attestation">Download .attestation.json</button>
+              </div>
+            </div>` : ''}
 
           <div tabindex="0" role="region" aria-labelledby="sec-findings-cap" class="skillops-table-wrap" style="margin-top:12px;">
             <table class="skillops-table">
@@ -389,6 +422,41 @@ PORTAL_SKILLOPS_JS = r"""
       });
 
       document.getElementById('btn-run-sec-scan')?.addEventListener('click', () => runServerSecurityScan(s, false));
+      document.getElementById('btn-export-sarif')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch(`/api/skill/${encodeURIComponent(s.id)}/security?format=sarif`);
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const text = await r.text();
+          downloadTextArtifact(`${s.name || s.id}-security.sarif`, text, 'application/sarif+json');
+          showToast('ok', `Exported SARIF v2.1.0 for /${s.name || s.id}`);
+        } catch (err) {
+          showToast('err', `SARIF export failed: ${err.message}`);
+        }
+      });
+      document.getElementById('btn-sign-zip')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch(`/api/skill/${encodeURIComponent(s.id)}/sign`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              full_skill_md: s.full_skill_md || '',
+              extra_files: s.extra_files || [],
+            }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.attestationBySkill[s.id] = d;
+          showToast('ok', `Signed ${d.slug}.zip (SHA-256: ${d.sha256.slice(0, 14)}…)`);
+          renderMain();
+        } catch (err) {
+          showToast('err', `Bundle signing failed: ${err.message}`);
+        }
+      });
+      document.getElementById('btn-dl-attestation')?.addEventListener('click', () => {
+        const att = STATE.attestationBySkill[s.id];
+        if (!att) return;
+        downloadTextArtifact(`${att.slug}.attestation.json`, JSON.stringify(att.attestation, null, 2));
+      });
       document.getElementById('btn-files-open-pr')?.addEventListener('click', () => openGitPrDialog(s));
     }
 
@@ -477,7 +545,8 @@ PORTAL_SKILLOPS_JS = r"""
     }
 
     /* ========= Tab 8: Enterprise SkillOps Workbench ========= */
-    async function loadSkillOpsData(subTab) {
+    async function loadSkillOpsData(subTab, activeSkillId = '') {
+      const targetSkill = activeSkillId || STATE.activeId || (CATALOG[0] ? CATALOG[0].id : '');
       try {
         if (subTab === 'packs') {
           const r = await fetch('/api/packs');
@@ -489,6 +558,16 @@ PORTAL_SKILLOPS_JS = r"""
               const d = await r.json();
               STATE.skillops.evalCasesText = JSON.stringify(d.cases || [], null, 2);
             }
+          }
+        } else if (subTab === 'git') {
+          if (targetSkill) {
+            const [rHist, rChg] = await Promise.all([
+              fetch(`/api/git/history?skill=${encodeURIComponent(targetSkill)}`),
+              fetch(`/api/changes?skill=${encodeURIComponent(targetSkill)}`),
+            ]);
+            if (rHist.ok) STATE.skillops.gitHistory = await rHist.json();
+            if (rChg.ok) STATE.skillops.changes = (await rChg.json()).change_requests || [];
+            STATE.skillops.gitSkillId = targetSkill;
           }
         } else if (subTab === 'telemetry') {
           const r = await fetch('/api/telemetry');
@@ -611,11 +690,12 @@ PORTAL_SKILLOPS_JS = r"""
       return `
         <div class="skillops-toolbar">
           <div>
-            <h3 class="skillops-h3">Golden Eval Suite (CI / Offline &amp; Vertex AI Gemini)</h3>
-            <p class="skillops-sub">Non-regression benchmark validating trigger selection, collision margins, required MCP tools, HITL gates, and optional live Vertex AI semantic routing.</p>
+            <h3 class="skillops-h3">Golden Eval Suite (Promptfoo, OTLP &amp; Vertex AI Gemini)</h3>
+            <p class="skillops-sub">Non-regression benchmark validating trigger selection, collision margins, required MCP tools, HITL gates, plus bidirectional Promptfoo YAML &amp; OpenTelemetry trace promotion.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="btn-secondary btn-sm" id="btn-eval-load-defaults">Auto-Generate Cases</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-eval-export-pf">Export Promptfoo YAML</button>
             <button type="button" class="btn-action btn-sm" id="btn-eval-run">Run Golden Eval Suite</button>
           </div>
         </div>
@@ -644,6 +724,17 @@ PORTAL_SKILLOPS_JS = r"""
           </div>
         </div>
 
+        <details class="skillops-card" style="margin-top:12px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:13px;">Import Dataset from Promptfoo YAML/JSON or OpenTelemetry (OTLP) Traces</summary>
+          <div style="margin-top:10px;">
+            <textarea id="eval-interop-input" class="code-box" style="width:100%;height:110px;resize:vertical;" placeholder="Paste Promptfoo YAML/JSON (tests: [...]) OR OTLP JSON (resourceSpans: [...]) from Langfuse / Phoenix / Cloud Trace..."></textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+              <button type="button" class="btn-secondary btn-xs" id="btn-eval-import-pf">Import Promptfoo Dataset</button>
+              <button type="button" class="btn-secondary btn-xs" id="btn-eval-import-otlp">Promote OTLP Traces → Eval Cases</button>
+            </div>
+          </div>
+        </details>
+
         ${res ? `
           <div class="skillops-kpi-row" style="margin-top:14px;">
             <div class="skillops-kpi"><span class="skillops-kpi-lbl">Pass Rate</span><span class="skillops-kpi-val" style="color:${res.pass_rate_pct >= 90 ? 'var(--g-green)' : 'var(--g-red)'};">${res.pass_rate_pct}% (Grade ${esc(res.grade)})</span></div>
@@ -667,6 +758,180 @@ PORTAL_SKILLOPS_JS = r"""
             <tbody>${rows}</tbody>
           </table>
         </div>
+      `;
+    }
+
+    function renderSkillOpsGitPanel(s) {
+      const hist = STATE.skillops.gitHistory;
+      const diff = STATE.skillops.gitDiff;
+      const changes = STATE.skillops.changes || [];
+      const changelog = STATE.skillops.gitChangelog || '';
+      const slug = s.name || s.id;
+      const commits = (hist && hist.commits) || [];
+      const tags = (hist && hist.tags) || [];
+
+      const commitRows = commits.length
+        ? commits.map(c => `
+            <tr>
+              <th scope="row">
+                <code>${esc(c.short_sha)}</code>
+                ${(c.tags || []).map(t => `<span class="badge pass" style="margin-left:4px;">${esc(t)}</span>`).join('')}
+              </th>
+              <td data-label="Author">${esc(c.author || '—')}</td>
+              <td data-label="Date">${esc(String(c.date || '').replace('T', ' ').slice(0, 16))}</td>
+              <td data-label="Commit Message">${esc(c.subject || '')}</td>
+              <td data-label="Actions">
+                <button type="button" class="btn-secondary btn-xs" data-git-diff-ref="${esc(c.short_sha)}">Diff → Worktree</button>
+                ${CAPS.writable ? `<button type="button" class="btn-ghost btn-xs" data-git-rollback-ref="${esc(c.short_sha)}" style="margin-left:4px;">Rollback</button>` : ''}
+              </td>
+            </tr>`).join('')
+        : `<tr><th scope="row">No Git history</th><td data-label="Info" colspan="4">Click <strong>Refresh Git History</strong> or run inside a Git-tracked skills workspace to inspect commits and SemVer tags for <code>/${esc(slug)}</code>.</td></tr>`;
+
+      const crRows = changes.length
+        ? changes.map(cr => `
+            <tr>
+              <th scope="row"><code>${esc(cr.id)}</code> ${sevBadgeHtml(cr.status)}</th>
+              <td data-label="Version &amp; Bump"><code>v${esc(cr.from_version || '—')}</code> → <code>v${esc(cr.to_version || '—')}</code> ${sevBadgeHtml(cr.bump_type || 'PATCH')}</td>
+              <td data-label="Git &amp; Approval">
+                ${cr.git_tag ? `<code>${esc(cr.git_tag)}</code>` : (cr.git_commit ? `<code>${esc(String(cr.git_commit).slice(0, 7))}</code>` : '—')}
+                ${cr.approval_id ? ` · <span class="badge warn">${esc(cr.approval_id)}</span>` : ''}
+                ${cr.hitl_regression ? ' <span class="badge fail">HITL REGRESSION</span>' : ''}
+              </td>
+              <td data-label="Summary">${esc(cr.summary || '')}<div style="font-size:11px;color:var(--text-dim);">by ${esc(cr.author || 'local')}</div></td>
+              <td data-label="Transition">
+                ${(cr.status === 'OPEN' || cr.status === 'PENDING_APPROVAL') ? `
+                  <button type="button" class="btn-action btn-xs" data-cr-id="${esc(cr.id)}" data-cr-status="APPROVED">Approve</button>
+                  <button type="button" class="btn-secondary btn-xs" data-cr-id="${esc(cr.id)}" data-cr-status="RELEASED" style="margin-left:4px;">Release</button>
+                ` : '<span style="color:var(--text-dim);font-size:12px;">Recorded</span>'}
+              </td>
+            </tr>`).join('')
+        : `<tr><th scope="row">No changes logged</th><td data-label="Info" colspan="4">Create a SemVer release or log a Change Request below to track governed versions for <code>/${esc(slug)}</code>.</td></tr>`;
+
+      const imp = (diff && diff.impact) || null;
+      return `
+        <div class="skillops-toolbar">
+          <div>
+            <h3 class="skillops-h3">Git Version Governance &amp; Change Management — /${esc(slug)}</h3>
+            <p class="skillops-sub">Track per-skill Git commits, annotated SemVer tags (<code>skill/${esc(slug)}/vX.Y.Z</code>), semantic breaking-change &amp; HITL regression impact, approver-gated rollbacks, and governed Change Requests.</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn-secondary btn-sm" id="btn-git-refresh">Refresh History</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-git-diff-head">Semantic Diff (HEAD → Worktree)</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-git-changelog">Generate Changelog</button>
+          </div>
+        </div>
+
+        <div class="skillops-kpi-row">
+          <div class="skillops-kpi"><span class="skillops-kpi-lbl">Git Mode / Branch</span><span class="skillops-kpi-val">${hist ? `${esc(hist.mode)} · ${esc(hist.branch || 'n/a')}` : '—'}</span></div>
+          <div class="skillops-kpi"><span class="skillops-kpi-lbl">Latest SemVer</span><span class="skillops-kpi-val"><code>v${esc((hist && hist.latest_version) || '1.0.0')}</code> ${hist && hist.is_dirty ? '<span class="badge warn">DIRTY</span>' : '<span class="badge pass">CLEAN</span>'}</span></div>
+          <div class="skillops-kpi"><span class="skillops-kpi-lbl">Commits / SemVer Tags</span><span class="skillops-kpi-val">${commits.length} commit(s) · ${tags.length} tag(s)</span></div>
+          <div class="skillops-kpi"><span class="skillops-kpi-lbl">Change Requests</span><span class="skillops-kpi-val">${changes.length}</span></div>
+        </div>
+
+        ${imp ? `
+          <div class="skillops-card" style="margin-top:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <strong>Semantic Governance Impact (${esc(diff.ref_a)} → ${esc(diff.ref_b)})</strong>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${sevBadgeHtml(imp.risk_level || 'LOW')}
+                ${sevBadgeHtml(imp.recommended_bump || 'PATCH')}
+                <span class="badge neutral">Suggested: v${esc(imp.recommended_next_version || '1.0.1')}</span>
+                ${imp.hitl_regression ? '<span class="badge fail">HITL GATE REGRESSION DETECTED</span>' : ''}
+                ${imp.requires_four_eyes ? '<span class="badge warn">4-Eyes Approval Required</span>' : ''}
+              </div>
+            </div>
+            ${(imp.breaking_changes || []).length ? `<div style="color:var(--g-red);font-size:12.5px;margin-bottom:4px;"><strong>Breaking:</strong> ${esc(imp.breaking_changes.join(' · '))}</div>` : ''}
+            ${(imp.feature_changes || []).length ? `<div style="color:var(--g-blue);font-size:12.5px;margin-bottom:4px;"><strong>Features:</strong> ${esc(imp.feature_changes.join(' · '))}</div>` : ''}
+            ${(imp.patch_changes || []).length ? `<div style="color:var(--text-dim);font-size:12.5px;margin-bottom:4px;"><strong>Patch:</strong> ${esc(imp.patch_changes.join(' · '))}</div>` : ''}
+            <pre class="code-box" style="margin-top:8px;max-height:200px;overflow:auto;">${esc((diff.diff && diff.diff.diff_text) || 'No textual differences.')}</pre>
+          </div>` : ''}
+
+        <div class="form-grid-2" style="margin-top:14px;">
+          <form id="form-git-release" class="skillops-card">
+            <h4 style="margin:0 0 10px;font-size:13px;">1. Cut Governed SemVer Release &amp; Git Tag</h4>
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="git-rel-bump">SemVer Bump Strategy</label>
+                <select id="git-rel-bump">
+                  <option value="auto">Auto (from Semantic Impact)</option>
+                  <option value="PATCH">PATCH (x.y.+1)</option>
+                  <option value="MINOR">MINOR (x.+1.0)</option>
+                  <option value="MAJOR">MAJOR (+1.0.0 Breaking)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="git-rel-ver">Explicit SemVer (Optional)</label>
+                <input type="text" id="git-rel-ver" placeholder="e.g. 2.1.0">
+              </div>
+            </div>
+            <div class="field">
+              <label for="git-rel-msg">Release Commit Message</label>
+              <input type="text" id="git-rel-msg" placeholder="feat(skill/${esc(slug)}): add compliance guardrail">
+            </div>
+            <button type="submit" class="btn-action btn-sm" ${!CAPS.writable ? 'disabled title="Local writable mode required for Git commit/tag"' : ''}>Commit &amp; Tag Release</button>
+          </form>
+
+          <form id="form-create-cr" class="skillops-card">
+            <h4 style="margin:0 0 10px;font-size:13px;">2. Log Governed Change Request (CR)</h4>
+            <div class="form-grid-2">
+              <div class="field"><label for="cr-to-ver">Target Version</label><input type="text" id="cr-to-ver" placeholder="1.1.0"></div>
+              <div class="field">
+                <label for="cr-bump">Change Class</label>
+                <select id="cr-bump">
+                  <option value="PATCH">PATCH (Docs/Prompt)</option>
+                  <option value="MINOR">MINOR (Tools/Steps)</option>
+                  <option value="MAJOR">MAJOR (Breaking/HITL)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field"><label for="cr-summary">Change Rationale &amp; Impact Summary</label><input type="text" id="cr-summary" required placeholder="Add human validation gate prior to ERP write"></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;"><input type="checkbox" id="cr-req-4eyes" checked> Auto-link 4-Eyes Approval</label>
+              <button type="submit" class="btn-secondary btn-sm">Create Change Request</button>
+            </div>
+          </form>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="git-hist-cap" class="skillops-table-wrap" style="margin-top:14px;">
+          <table class="skillops-table">
+            <caption id="git-hist-cap">Git Commit &amp; SemVer Tag History — /${esc(slug)}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Commit &amp; Tags</th>
+                <th scope="col">Author</th>
+                <th scope="col">Date</th>
+                <th scope="col">Message</th>
+                <th scope="col">Diff &amp; Rollback</th>
+              </tr>
+            </thead>
+            <tbody>${commitRows}</tbody>
+          </table>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="cr-table-cap" class="skillops-table-wrap" style="margin-top:14px;">
+          <table class="skillops-table">
+            <caption id="cr-table-cap">Change Management Registry — /${esc(slug)} (${changes.length} record(s))</caption>
+            <thead>
+              <tr>
+                <th scope="col">Change ID &amp; Status</th>
+                <th scope="col">Version &amp; Bump</th>
+                <th scope="col">Git Tag &amp; 4-Eyes</th>
+                <th scope="col">Summary</th>
+                <th scope="col">Action</th>
+              </tr>
+            </thead>
+            <tbody>${crRows}</tbody>
+          </table>
+        </div>
+
+        ${changelog ? `
+          <div class="skillops-card" style="margin-top:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong>Generated Markdown Changelog</strong>
+              <button type="button" class="btn-secondary btn-xs" id="btn-dl-changelog">Download CHANGELOG.md</button>
+            </div>
+            <pre class="code-box" style="max-height:200px;overflow:auto;">${esc(changelog)}</pre>
+          </div>` : ''}
       `;
     }
 
@@ -764,7 +1029,7 @@ PORTAL_SKILLOPS_JS = r"""
       `;
     }
 
-    function renderSkillOpsTelemetryPanel() {
+    function renderSkillOpsTelemetryPanel(s) {
       const rep = STATE.skillops.telemetry;
       const defs = CAPS.defaults || {};
       const rows = (rep && rep.skills && rep.skills.length)
@@ -776,16 +1041,17 @@ PORTAL_SKILLOPS_JS = r"""
               <td data-label="HITL Reject %">${(r.hitl_approvals + r.hitl_rejections) ? r.hitl_rejection_rate_pct + '% (' + r.hitl_rejections + '/' + (r.hitl_approvals + r.hitl_rejections) + ')' : '—'}</td>
               <td data-label="Latency / Cost">${r.avg_latency_ms} ms (p95 ${r.p95_latency_ms} ms) · $${r.est_cost_usd}</td>
             </tr>`).join('')
-        : `<tr><th scope="row">No events ingested</th><td data-label="Info" colspan="4">Click <strong>Load 30-Day Demo Telemetry</strong> or query <strong>Cloud Logging</strong> to analyze runtime usage and detect zombie skills.</td></tr>`;
+        : `<tr><th scope="row">No events ingested</th><td data-label="Info" colspan="4">Click <strong>Load 30-Day Demo Telemetry</strong>, ingest <strong>OTLP traces</strong>, or query <strong>Cloud Logging</strong> to detect zombie skills.</td></tr>`;
 
       return `
         <div class="skillops-toolbar">
           <div>
-            <h3 class="skillops-h3">Runtime Telemetry &amp; Zombie-Skill Analytics</h3>
-            <p class="skillops-sub">Track invocations, success rates, HITL rejection friction, latency, token cost, and unused zombie skills from Cloud Logging or webhook ingestion.</p>
+            <h3 class="skillops-h3">Runtime Telemetry, OpenTelemetry (OTLP) &amp; Zombie-Skill Analytics</h3>
+            <p class="skillops-sub">Connect Langfuse, Arize Phoenix (OpenInference), or Google Cloud Trace OTLP spans directly to Runtime Telemetry and promote production traces into Golden Eval cases.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="btn-action btn-sm" id="btn-tel-load-demo">Load 30-Day Demo Telemetry</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-tel-export-otlp">Export OTLP JSON</button>
             <button type="button" class="btn-cloud btn-sm" id="btn-tel-fetch-gcp">Fetch Cloud Logging</button>
           </div>
         </div>
@@ -804,6 +1070,18 @@ PORTAL_SKILLOPS_JS = r"""
             <div class="field" style="margin-bottom:0;"><label for="tel-filter">Optional Log Filter</label><input type="text" id="tel-filter" placeholder="severity>=INFO"></div>
           </div>
         </div>
+
+        <details class="skillops-card" style="margin-top:12px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:13px;">OpenTelemetry (OTLP / HTTP JSON) Bridge — Langfuse, Arize Phoenix, Cloud Trace</summary>
+          <div style="margin-top:10px;">
+            <textarea id="tel-otlp-json" class="code-box" style="width:100%;height:110px;resize:vertical;" placeholder='{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"langfuse-prod"}}]},"scopeSpans":[{"spans":[{"name":"/enterprise-dag-orchestrator","attributes":[{"key":"skill.id","value":{"stringValue":"enterprise-dag-orchestrator"}},{"key":"input.value","value":{"stringValue":"Run compliance audit"}}]}]}]}]}'></textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+              <button type="button" class="btn-ghost btn-xs" id="btn-tel-sample-otlp">Fill Sample OTLP Span (/${esc((s && (s.name || s.id)) || 'skill')})</button>
+              <button type="button" class="btn-secondary btn-xs" id="btn-tel-ingest-otlp">Ingest OTLP → Telemetry</button>
+              <button type="button" class="btn-action btn-xs" id="btn-tel-otlp-to-eval">Promote OTLP → Eval Suite</button>
+            </div>
+          </div>
+        </details>
 
         <div tabindex="0" role="region" aria-labelledby="tel-table-cap" class="skillops-table-wrap" style="margin-top:14px;">
           <table class="skillops-table">
@@ -824,8 +1102,11 @@ PORTAL_SKILLOPS_JS = r"""
     }
 
     function renderSkillOpsAdminPanel(s) {
-      const rbac = STATE.skillops.rbac || { actor: CAPS.iap_user || 'local-workspace', role: 'admin', config: { enforce_rbac: false, require_four_eyes_approval: true, default_role: 'author', admins: [], approvers: [], authors: [], viewers: [] } };
+      const rbac = STATE.skillops.rbac || { actor: CAPS.iap_user || 'local-workspace', role: 'admin', storage_backend: CAPS.storage_backend, config: { enforce_rbac: false, require_four_eyes_approval: true, default_role: 'author', admins: [], approvers: [], authors: [], viewers: [] } };
       const cfg = rbac.config || {};
+      const storeMeta = rbac.storage_backend || CAPS.storage_backend || { backend: 'sqlite', ha_multi_replica: false };
+      const storageLabel = storeMeta.backend === 'firestore' ? 'Cloud Firestore HA' : 'SQLite WAL';
+      const airgap = STATE.skillops.airgapAudit;
       const approvals = STATE.skillops.approvals || [];
       const audit = STATE.skillops.audit || [];
       const tax = STATE.skillops.taxonomy || { custom_domains: [], mcp_tools: [] };
@@ -865,14 +1146,31 @@ PORTAL_SKILLOPS_JS = r"""
       return `
         <div class="skillops-toolbar">
           <div>
-            <h3 class="skillops-h3">RBAC (IAP), 4-Eyes Approvals, Custom Taxonomy, MCP Registry &amp; Audit Trail</h3>
-            <p class="skillops-sub">Current identity: <strong>${esc(rbac.actor)}</strong> · Effective role: <span class="badge info">${esc(rbac.role)}</span></p>
+            <h3 class="skillops-h3">RBAC (IAP), 4-Eyes Approvals, Storage, Air-Gap CSP &amp; Audit Trail</h3>
+            <p class="skillops-sub">
+              Identity: <strong>${esc(rbac.actor)}</strong> · Role: <span class="badge info">${esc(rbac.role)}</span>
+              · Storage: <span class="badge ${storeMeta.ha_multi_replica ? 'pass' : 'neutral'}">${esc(storageLabel)}</span>
+            </p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn-secondary btn-sm" id="btn-run-airgap-audit">Run Air-Gap / Strict-CSP Audit</button>
             <button type="button" class="btn-action btn-sm" id="btn-submit-approval">Submit /${esc(s.name || s.id)} for 4-Eyes Approval</button>
             <button type="button" class="btn-secondary btn-sm" id="btn-refresh-admin">Refresh</button>
           </div>
         </div>
+
+        ${airgap ? `
+          <div class="skillops-card" style="margin-bottom:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div>
+                <strong>Zero-CDN &amp; Strict-CSP Air-Gap Self-Audit</strong> ${sevBadgeHtml(airgap.status)}
+                <div style="font-size:12px;color:var(--text-dim);margin-top:4px;">
+                  Zero-CDN: <strong>${airgap.zero_cdn ? 'YES' : 'NO'}</strong> · Standalone Meta CSP: <strong>${airgap.has_meta_csp ? 'ENFORCED' : 'MISSING'}</strong> · Bundle: ${(airgap.html_bytes / 1024).toFixed(1)} KB
+                </div>
+                <div style="font-size:11px;color:var(--text-dim);margin-top:4px;">HTTP CSP: <code>${esc(airgap.http_csp_header || '')}</code></div>
+              </div>
+            </div>
+          </div>` : ''}
 
         <div class="form-grid-2">
           <form id="form-rbac-policy" class="skillops-card">
@@ -949,7 +1247,7 @@ PORTAL_SKILLOPS_JS = r"""
 
           <div tabindex="0" role="region" aria-labelledby="audit-table-cap" class="skillops-table-wrap">
             <table class="skillops-table">
-              <caption id="audit-table-cap">Persistent SQLite Audit Trail (Latest ${audit.length} events)</caption>
+              <caption id="audit-table-cap">Persistent ${esc(storageLabel)} Audit Trail (Latest ${audit.length} events)</caption>
               <thead>
                 <tr>
                   <th scope="col">Action &amp; Status</th>
@@ -970,6 +1268,7 @@ PORTAL_SKILLOPS_JS = r"""
       const subTabs = [
         { key: 'packs', label: 'Agent Packs' },
         { key: 'eval', label: 'Eval Suite' },
+        { key: 'git', label: 'Git Versions & Changes' },
         { key: 'revisions', label: 'Revisions & Promotion' },
         { key: 'telemetry', label: 'Runtime Telemetry' },
         { key: 'admin', label: 'RBAC, Audit & Registry' },
@@ -977,8 +1276,9 @@ PORTAL_SKILLOPS_JS = r"""
       let body = '';
       if (sub === 'packs') body = renderSkillOpsPacksPanel();
       else if (sub === 'eval') body = renderSkillOpsEvalPanel();
+      else if (sub === 'git') body = renderSkillOpsGitPanel(s);
       else if (sub === 'revisions') body = renderSkillOpsRevisionsPanel(s);
-      else if (sub === 'telemetry') body = renderSkillOpsTelemetryPanel();
+      else if (sub === 'telemetry') body = renderSkillOpsTelemetryPanel(s);
       else body = renderSkillOpsAdminPanel(s);
 
       return `
@@ -998,7 +1298,7 @@ PORTAL_SKILLOPS_JS = r"""
         btn.addEventListener('click', () => {
           STATE.skillopsSubView = btn.dataset.skillopsTab;
           renderMain();
-          loadSkillOpsData(STATE.skillopsSubView);
+          loadSkillOpsData(STATE.skillopsSubView, s.id);
         });
       });
 
@@ -1006,20 +1306,25 @@ PORTAL_SKILLOPS_JS = r"""
       const sub = STATE.skillopsSubView || 'packs';
       if (sub === 'packs' && !STATE.skillops.packs && !STATE.skillops._loadingPacks) {
         STATE.skillops._loadingPacks = true;
-        loadSkillOpsData('packs').finally(() => { STATE.skillops._loadingPacks = false; });
+        loadSkillOpsData('packs', s.id).finally(() => { STATE.skillops._loadingPacks = false; });
       } else if (sub === 'eval' && !STATE.skillops.evalCasesText && !STATE.skillops._loadingEval) {
         STATE.skillops._loadingEval = true;
-        loadSkillOpsData('eval').finally(() => { STATE.skillops._loadingEval = false; });
+        loadSkillOpsData('eval', s.id).finally(() => { STATE.skillops._loadingEval = false; });
+      } else if (sub === 'git' && STATE.skillops.gitSkillId !== s.id && !STATE.skillops._loadingGit) {
+        STATE.skillops._loadingGit = true;
+        STATE.skillops.gitDiff = null;
+        STATE.skillops.gitChangelog = '';
+        loadSkillOpsData('git', s.id).finally(() => { STATE.skillops._loadingGit = false; });
       } else if (sub === 'telemetry' && !STATE.skillops.telemetry && !STATE.skillops._loadingTel) {
         STATE.skillops._loadingTel = true;
-        loadSkillOpsData('telemetry').finally(() => { STATE.skillops._loadingTel = false; });
+        loadSkillOpsData('telemetry', s.id).finally(() => { STATE.skillops._loadingTel = false; });
       } else if (sub === 'admin' && !STATE.skillops.rbac && !STATE.skillops._loadingAdmin) {
         STATE.skillops._loadingAdmin = true;
-        loadSkillOpsData('admin').finally(() => { STATE.skillops._loadingAdmin = false; });
+        loadSkillOpsData('admin', s.id).finally(() => { STATE.skillops._loadingAdmin = false; });
       }
 
       // Packs handlers
-      document.getElementById('btn-refresh-packs')?.addEventListener('click', () => loadSkillOpsData('packs'));
+      document.getElementById('btn-refresh-packs')?.addEventListener('click', () => loadSkillOpsData('packs', s.id));
       document.getElementById('form-create-pack')?.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const skillIds = Array.from(main.querySelectorAll('input[name="pack-skill-id"]:checked')).map(el => el.value);
@@ -1050,14 +1355,14 @@ PORTAL_SKILLOPS_JS = r"""
             const d = await r.json();
             if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
             showToast('info', `Deleted custom pack ${btn.dataset.delPack}`);
-            loadSkillOpsData('packs');
+            loadSkillOpsData('packs', s.id);
           } catch (err) {
             showToast('err', err.message);
           }
         });
       });
 
-      // Eval Suite handlers
+      // Eval Suite & Promptfoo / OTLP handlers
       document.getElementById('eval-mode')?.addEventListener('change', (ev) => {
         STATE.skillops.evalMode = ev.target.value;
       });
@@ -1067,6 +1372,51 @@ PORTAL_SKILLOPS_JS = r"""
           const d = await r.json();
           STATE.skillops.evalCasesText = JSON.stringify(d.cases || [], null, 2);
           showToast('ok', `Generated ${(d.cases || []).length} golden eval case(s)`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-eval-export-pf')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/eval/promptfoo');
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const text = await r.text();
+          downloadTextArtifact('promptfooconfig.yaml', text, 'application/yaml');
+          showToast('ok', 'Exported Promptfoo YAML configuration');
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-eval-import-pf')?.addEventListener('click', async () => {
+        const content = document.getElementById('eval-interop-input')?.value || '';
+        try {
+          const r = await fetch('/api/eval/import-promptfoo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.evalCasesText = JSON.stringify(d.cases || [], null, 2);
+          showToast('ok', `Imported ${d.count} Promptfoo test case(s)`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-eval-import-otlp')?.addEventListener('click', async () => {
+        const content = document.getElementById('eval-interop-input')?.value || '';
+        try {
+          const r = await fetch('/api/eval/import-otlp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.evalCasesText = JSON.stringify(d.cases || [], null, 2);
+          showToast('ok', `Promoted ${d.count} OTLP trace(s) into Golden Eval cases`);
           renderMain();
         } catch (err) {
           showToast('err', err.message);
@@ -1102,6 +1452,137 @@ PORTAL_SKILLOPS_JS = r"""
         } catch (err) {
           showToast('err', err.message);
         }
+      });
+
+      // Git Version Governance & Change Management handlers
+      document.getElementById('btn-git-refresh')?.addEventListener('click', () => loadSkillOpsData('git', s.id));
+      document.getElementById('btn-git-diff-head')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/git/diff', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ skill: s.name || s.id, ref_a: 'HEAD', ref_b: 'WORKTREE' }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.gitDiff = d;
+          showToast('ok', `Semantic impact: ${(d.impact && d.impact.recommended_bump) || 'PATCH'} (${(d.impact && d.impact.risk_level) || 'LOW'})`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-git-changelog')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch(`/api/git/changelog?skill=${encodeURIComponent(s.name || s.id)}`);
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.gitChangelog = d.changelog_markdown || '';
+          showToast('ok', `Generated CHANGELOG for /${s.name || s.id}`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-dl-changelog')?.addEventListener('click', () => {
+        if (!STATE.skillops.gitChangelog) return;
+        downloadTextArtifact(`CHANGELOG-${s.name || s.id}.md`, STATE.skillops.gitChangelog, 'text/markdown');
+      });
+      main.querySelectorAll('[data-git-diff-ref]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          try {
+            const r = await fetch('/api/git/diff', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ skill: s.name || s.id, ref_a: btn.dataset.gitDiffRef, ref_b: 'WORKTREE' }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            STATE.skillops.gitDiff = d;
+            renderMain();
+          } catch (err) {
+            showToast('err', err.message);
+          }
+        });
+      });
+      main.querySelectorAll('[data-git-rollback-ref]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          try {
+            const r = await fetch('/api/git/rollback', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ skill: s.name || s.id, target_ref: btn.dataset.gitRollbackRef }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            showToast('ok', `Rolled back /${s.name || s.id} to ${btn.dataset.gitRollbackRef}`);
+            loadSkillOpsData('git', s.id);
+          } catch (err) {
+            showToast('err', err.message);
+          }
+        });
+      });
+      document.getElementById('form-git-release')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        try {
+          const r = await fetch('/api/git/release', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              skill: s.name || s.id,
+              bump: document.getElementById('git-rel-bump')?.value || 'auto',
+              explicit_version: document.getElementById('git-rel-ver')?.value.trim() || '',
+              commit_message: document.getElementById('git-rel-msg')?.value.trim() || '',
+              create_tag: true,
+            }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          showToast('ok', `Released v${d.release.version} (${d.release.tag || d.release.short_sha})`);
+          loadSkillOpsData('git', s.id);
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('form-create-cr')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        try {
+          const r = await fetch('/api/changes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              skill_id: s.name || s.id,
+              from_version: (STATE.skillops.gitHistory && STATE.skillops.gitHistory.latest_version) || '1.0.0',
+              to_version: document.getElementById('cr-to-ver')?.value.trim() || '1.0.1',
+              bump_type: document.getElementById('cr-bump')?.value || 'PATCH',
+              summary: document.getElementById('cr-summary')?.value.trim() || '',
+              request_approval: Boolean(document.getElementById('cr-req-4eyes')?.checked),
+            }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          showToast('ok', `Logged Change Request ${d.change_request.id}`);
+          loadSkillOpsData('git', s.id);
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      main.querySelectorAll('[data-cr-id]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          try {
+            const r = await fetch(`/api/changes/${encodeURIComponent(btn.dataset.crId)}/status`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: btn.dataset.crStatus }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            showToast('ok', `Change ${btn.dataset.crId} → ${d.change_request.status}`);
+            loadSkillOpsData('git', s.id);
+          } catch (err) {
+            showToast('err', err.message);
+          }
+        });
       });
 
       // Revisions & Promotion handlers
@@ -1228,7 +1709,7 @@ PORTAL_SKILLOPS_JS = r"""
         }
       });
 
-      // Telemetry handlers
+      // Telemetry & OTLP handlers
       document.getElementById('btn-tel-load-demo')?.addEventListener('click', async () => {
         try {
           const r = await fetch('/api/telemetry/ingest', {
@@ -1240,6 +1721,78 @@ PORTAL_SKILLOPS_JS = r"""
           if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
           STATE.skillops.telemetry = d.report;
           showToast('ok', `Loaded ${d.ingested_count} sample telemetry events`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-tel-export-otlp')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/telemetry/otlp');
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const text = await r.text();
+          downloadTextArtifact('skill-telemetry-otlp.json', text, 'application/json');
+          showToast('ok', 'Exported OTLP/HTTP JSON trace bundle');
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-tel-sample-otlp')?.addEventListener('click', () => {
+        const box = document.getElementById('tel-otlp-json');
+        if (!box) return;
+        const nowNs = String(Date.now() * 1000000);
+        const endNs = String((Date.now() + 850) * 1000000);
+        const sample = {
+          resourceSpans: [{
+            resource: { attributes: [{ key: 'service.name', value: { stringValue: 'langfuse-prod-agent' } }] },
+            scopeSpans: [{
+              spans: [{
+                name: `/${s.name || s.id}`,
+                startTimeUnixNano: nowNs,
+                endTimeUnixNano: endNs,
+                attributes: [
+                  { key: 'skill.id', value: { stringValue: s.id } },
+                  { key: 'input.value', value: { stringValue: `Execute /${s.name || s.id}: ${(s.description || '').slice(0, 90)}` } },
+                  { key: 'gen_ai.usage.total_tokens', value: { intValue: '1420' } },
+                  { key: 'hitl.decision', value: { stringValue: 'approved' } },
+                ],
+                status: { code: 1 },
+              }],
+            }],
+          }],
+        };
+        box.value = JSON.stringify(sample, null, 2);
+      });
+      document.getElementById('btn-tel-ingest-otlp')?.addEventListener('click', async () => {
+        const content = document.getElementById('tel-otlp-json')?.value || '';
+        try {
+          const r = await fetch('/api/telemetry/otlp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.telemetry = d.report;
+          showToast('ok', `Ingested ${d.ingested_count} OTLP span(s) into Runtime Telemetry`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
+      document.getElementById('btn-tel-otlp-to-eval')?.addEventListener('click', async () => {
+        const content = document.getElementById('tel-otlp-json')?.value || '';
+        try {
+          const r = await fetch('/api/eval/import-otlp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.evalCasesText = JSON.stringify(d.cases || [], null, 2);
+          STATE.skillopsSubView = 'eval';
+          showToast('ok', `Promoted ${d.count} OTLP span(s) → Eval Suite`);
           renderMain();
         } catch (err) {
           showToast('err', err.message);
@@ -1266,8 +1819,20 @@ PORTAL_SKILLOPS_JS = r"""
         }
       });
 
-      // Admin: RBAC, 4-Eyes Approvals, Taxonomy & MCP Registry
-      document.getElementById('btn-refresh-admin')?.addEventListener('click', () => loadSkillOpsData('admin'));
+      // Admin: RBAC, 4-Eyes Approvals, Air-Gap Audit, Taxonomy & MCP Registry
+      document.getElementById('btn-refresh-admin')?.addEventListener('click', () => loadSkillOpsData('admin', s.id));
+      document.getElementById('btn-run-airgap-audit')?.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/airgap/audit');
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+          STATE.skillops.airgapAudit = d;
+          showToast(d.status === 'PASS' ? 'ok' : 'err', `Air-Gap / Strict-CSP Audit: ${d.status} (Zero-CDN=${d.zero_cdn})`);
+          renderMain();
+        } catch (err) {
+          showToast('err', err.message);
+        }
+      });
       document.getElementById('btn-submit-approval')?.addEventListener('click', async () => {
         try {
           const r = await fetch('/api/approvals', {
@@ -1283,7 +1848,7 @@ PORTAL_SKILLOPS_JS = r"""
           const d = await r.json();
           if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
           showToast('ok', `Submitted approval request ${d.approval.id}`);
-          loadSkillOpsData('admin');
+          loadSkillOpsData('admin', s.id);
         } catch (err) {
           showToast('err', err.message);
         }
@@ -1299,7 +1864,7 @@ PORTAL_SKILLOPS_JS = r"""
             const d = await r.json();
             if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
             showToast('ok', `Approval ${btn.dataset.decideApr} -> ${btn.dataset.decision}`);
-            loadSkillOpsData('admin');
+            loadSkillOpsData('admin', s.id);
           } catch (err) {
             showToast('err', err.message);
           }
@@ -1323,7 +1888,7 @@ PORTAL_SKILLOPS_JS = r"""
           const d = await r.json();
           if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
           showToast('ok', 'Saved RBAC policy');
-          loadSkillOpsData('admin');
+          loadSkillOpsData('admin', s.id);
         } catch (err) {
           showToast('err', err.message);
         }
@@ -1365,7 +1930,7 @@ PORTAL_SKILLOPS_JS = r"""
           const d = await r.json();
           if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
           showToast('ok', `Discovered ${d.discovered_count} MCP tool(s) from GCP Agent Registry`);
-          loadSkillOpsData('admin');
+          loadSkillOpsData('admin', s.id);
         } catch (err) {
           showToast('err', err.message);
         }

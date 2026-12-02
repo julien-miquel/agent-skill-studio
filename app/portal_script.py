@@ -25,6 +25,7 @@ PORTAL_JS = r"""
       source: 'local',
       defaults: { project: '', location: 'global', engine_id: 'global-gemini-enterprise', skills_dir: '' },
       iap_user: '',
+      storage_backend: { backend: 'sqlite', ha_multi_replica: false },
     }, INITIAL_CAPS || {});
 
     const STATE = {
@@ -73,6 +74,7 @@ PORTAL_JS = r"""
       // SkillOps multi-file, security & enterprise lifecycle state
       activeFileBySkill: {},
       securityCacheBySkill: {},
+      attestationBySkill: {},
       skillopsSubView: 'packs',
       skillops: {
         packs: null,
@@ -82,6 +84,12 @@ PORTAL_JS = r"""
         revisions: null,
         diffResult: null,
         telemetry: null,
+        gitHistory: null,
+        gitSkillId: '',
+        gitDiff: null,
+        gitChangelog: '',
+        changes: [],
+        airgapAudit: null,
         rbac: null,
         approvals: [],
         audit: [],

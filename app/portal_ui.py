@@ -29,6 +29,8 @@ def render_portal_html(
     source_mode: str = "local",
     defaults: dict[str, str] | None = None,
     iap_user: str = "",
+    strict_csp: bool = False,
+    storage_backend: dict[str, Any] | None = None,
 ) -> str:
     """Renders a 100% self-contained, zero-CDN HTML portal (strict CSP safe)."""
     safe_catalog_json = json.dumps(catalog, ensure_ascii=False).replace("</", "<\\/")
@@ -39,10 +41,20 @@ def render_portal_html(
             "source": source_mode,
             "defaults": defaults or {"project": "", "location": "global", "engine_id": "global-gemini-enterprise"},
             "iap_user": iap_user or "",
+            "strict_csp": bool(strict_csp),
+            "storage_backend": storage_backend or {"backend": "sqlite", "ha_multi_replica": False},
         },
         ensure_ascii=False,
     ).replace("</", "<\\/")
     escaped_title = html.escape(title)
+    csp_meta = (
+        '\n  <meta http-equiv="Content-Security-Policy" content="'
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'none'; font-src 'none'; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'\">"
+        if strict_csp
+        else ""
+    )
 
     js_block = (
         PORTAL_JS.replace("__SPRAWL_JS__", PORTAL_SPRAWL_JS)
@@ -53,6 +65,7 @@ def render_portal_html(
     )
 
     page = _HTML_SHELL
+    page = page.replace("__CSP_META__", csp_meta)
     page = page.replace("__TITLE__", escaped_title)
     page = page.replace("__PORTAL_CSS__", PORTAL_CSS)
     page = page.replace("__PORTAL_JS__", js_block)
@@ -64,7 +77,7 @@ _HTML_SHELL = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light dark">__CSP_META__
   <script data-fouc-theme>
     try {
       const s = localStorage.getItem("color-scheme");

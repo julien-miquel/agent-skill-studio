@@ -3,7 +3,8 @@ name: agent-skill-studio
 description: Visual Acyclic DAG Editor, Dry-Run Simulator, Multi-Source Connector Hub, and 4-Pillar Skill Sprawl Governance Workbench for agentskills.io (SKILL.md + .zip) and Google Cloud Agent Registry. Use when inspecting, authoring, simulating, governing, or publishing agent skills.
 license: Apache-2.0
 metadata:
-  owner: platform-ai-engineering
+  author: "Julien MIQUEL <julienmiquel@google.com>"
+  owner: "julienmiquel@google.com"
   team: agent-platform
   version: "1.0.0"
   last_reviewed: "2026-12-01"

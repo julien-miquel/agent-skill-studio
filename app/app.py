@@ -60,6 +60,26 @@ from dag_engine import (  # noqa: E402
     serialize_workflow_to_skill_md,
     validate_dag_acyclic,
 )
+from enterprise_integrations import (  # noqa: E402
+    STRICT_CSP_HEADER,
+    FirestoreSkillOpsStore,
+    audit_zero_cdn_and_csp,
+    build_airgap_deployment_bundle,
+    convert_otlp_traces_to_eval_cases,
+    create_skillops_store,
+    diff_git_skill_versions,
+    export_eval_to_promptfoo_yaml,
+    export_telemetry_to_otlp,
+    generate_git_skill_changelog,
+    get_git_skill_history,
+    import_promptfoo_dataset,
+    parse_otlp_traces_to_telemetry,
+    release_git_skill_version,
+    render_security_sarif,
+    rollback_git_skill_version,
+    sign_skill_zip_bundle,
+    verify_skill_zip_signature,
+)
 from portal_ui import render_portal_html as _render_portal_ui_html  # noqa: E402
 from skillops_engine import (  # noqa: E402
     CatalogIndex,
@@ -105,7 +125,7 @@ STOP_RE = re.compile(
 
 HITL_RE = re.compile(
     r"\b("
-    r"human-in-the-loop|hitl|validation\s+humaine|confirmation\s+humaine|"
+    r"human-in-the-loop|hitl|human\s+validation(?:\s+gate)?|validation\s+humaine|confirmation\s+humaine|"
     r"confirmation\s+explicite|manual\s+\w*\s*confirmation|pause\s+for\s+.*approval|"
     r"require[sd]?\s+.*approval|souhaitez-vous\s+que\s+j['’]applique"
     r")\b",
@@ -1263,6 +1283,8 @@ def render_portal_html(
     source_mode: str = "local",
     defaults: dict[str, str] | None = None,
     iap_user: str = "",
+    strict_csp: bool = False,
+    storage_backend: dict[str, Any] | None = None,
 ) -> str:
     """Renders a 100% self-contained, zero-CDN HTML portal (strict CSP safe)."""
     dep_graph = build_dependency_graph(catalog)
@@ -1274,6 +1296,8 @@ def render_portal_html(
         source_mode=source_mode,
         defaults=defaults or {},
         iap_user=iap_user,
+        strict_csp=strict_csp,
+        storage_backend=storage_backend,
     )
 
 
@@ -1286,13 +1310,16 @@ class PortalHandler(BaseHTTPRequestHandler):
     default_project: str = os.environ.get("GCP_PROJECT", "")
     default_location: str = os.environ.get("GCP_LOCATION", "global")
     default_engine_id: str = os.environ.get("GE_ENGINE_ID", "global-gemini-enterprise")
-    skillops_store: SkillOpsStore | None = None
+    storage_backend: str = os.environ.get("SKILL_STUDIO_STORAGE", "sqlite")
+    firestore_project: str = os.environ.get("FIRESTORE_PROJECT", "")
+    firestore_database: str = os.environ.get("FIRESTORE_DATABASE", "(default)")
+    skillops_store: SkillOpsStore | FirestoreSkillOpsStore | None = None
     catalog_index: CatalogIndex = CatalogIndex()
     _index_sig: tuple[int, tuple[str, ...]] = (-1, ())
     _lock = threading.Lock()
 
     @classmethod
-    def _get_store(cls) -> SkillOpsStore:
+    def _get_store(cls) -> SkillOpsStore | FirestoreSkillOpsStore:
         if cls.skillops_store is None:
             db_path: pathlib.Path | None = None
             if cls.writable and cls.skills_dir is not None:
@@ -1302,7 +1329,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                     db_path = cand
                 except Exception:
                     db_path = None
-            cls.skillops_store = SkillOpsStore(db_path=db_path)
+            cls.skillops_store = create_skillops_store(
+                backend=cls.storage_backend,
+                db_path=db_path,
+                firestore_project=cls.firestore_project or cls.default_project,
+                firestore_database=cls.firestore_database,
+            )
         return cls.skillops_store
 
     @classmethod
@@ -1416,6 +1448,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         iap_user = self._get_iap_user()
         store = self._get_store()
         actor_role = store.resolve_role(iap_user)
+        backend_meta = store.backend_info()
 
         if path == "/health":
             self._send_json(
@@ -1426,7 +1459,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "dag_editor": True,
                     "sprawl_governance": True,
                     "skillops_enabled": True,
-                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url", "git_pr"],
+                    "storage_backend": backend_meta,
+                    "strict_csp": True,
+                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url", "git_pr", "otlp", "promptfoo"],
                 }
             )
         elif path == "/api/capabilities":
@@ -1441,10 +1476,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "actor_role": actor_role,
                     "rbac_enforced": bool(rbac_cfg.get("enforce_rbac")),
                     "require_four_eyes_approval": bool(rbac_cfg.get("require_four_eyes_approval", True)),
+                    "storage_backend": backend_meta,
+                    "strict_csp": True,
                     "sprawl_governance": True,
                     "skillops_enabled": True,
                     "connected_sources": _summarize_sources(self.catalog),
-                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url", "git_pr"],
+                    "connectors": ["agent_registry", "skills_store", "local", "upload", "github_url", "git_pr", "otlp", "promptfoo"],
                 }
             )
         elif path == "/api/sources/status":
@@ -1455,6 +1492,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "defaults": self._get_defaults(),
                     "iap_user": iap_user,
                     "actor_role": actor_role,
+                    "storage_backend": backend_meta,
                 }
             )
         elif path == "/api/sources/discover":
@@ -1489,7 +1527,18 @@ class PortalHandler(BaseHTTPRequestHandler):
         elif path == "/api/graph":
             self._send_json(build_dependency_graph(self.catalog))
         elif path == "/api/security":
-            self._send_json(scan_catalog_security(self.catalog))
+            sec_report = scan_catalog_security(self.catalog)
+            fmt = (qs.get("format", ["json"])[0] or "json").strip().lower()
+            if fmt == "sarif":
+                sarif_bytes = (json.dumps(render_security_sarif(sec_report), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/sarif+json; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="skill-security.sarif"')
+                self.send_header("Content-Length", str(len(sarif_bytes)))
+                self.end_headers()
+                self.wfile.write(sarif_bytes)
+            else:
+                self._send_json(sec_report)
         elif path == "/api/packs":
             try:
                 budget = max(1000, int(qs.get("token_budget", ["16000"])[0] or "16000"))
@@ -1504,6 +1553,14 @@ class PortalHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/eval/defaults":
             self._send_json({"cases": generate_default_eval_cases(self.catalog)})
+        elif path == "/api/eval/promptfoo":
+            yaml_bytes = export_eval_to_promptfoo_yaml(self.catalog).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/yaml; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="promptfooconfig.yaml"')
+            self.send_header("Content-Length", str(len(yaml_bytes)))
+            self.end_headers()
+            self.wfile.write(yaml_bytes)
         elif path == "/api/taxonomy":
             self._send_json(store.get_taxonomy_and_registry())
         elif path == "/api/rbac":
@@ -1511,6 +1568,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 {
                     "actor": iap_user or "local-workspace",
                     "role": actor_role,
+                    "storage_backend": backend_meta,
                     "config": store.get_rbac_config(),
                 }
             )
@@ -1531,8 +1589,56 @@ class PortalHandler(BaseHTTPRequestHandler):
                 zdays = 30
             events = store.list_telemetry_events()
             self._send_json(analyze_runtime_telemetry(self.catalog, events, zombie_days=zdays))
+        elif path == "/api/telemetry/otlp":
+            events = store.list_telemetry_events()
+            otlp_obj = export_telemetry_to_otlp(events)
+            self._send_json(otlp_obj)
         elif path == "/api/telemetry/demo-pack":
             self._send_json({"events": get_sample_telemetry_events(self.catalog)})
+        elif path == "/api/git/history":
+            slug = (qs.get("skill", [""])[0] or qs.get("slug", [""])[0] or "").strip()
+            try:
+                lim = int(qs.get("limit", ["25"])[0] or "25")
+            except ValueError:
+                lim = 25
+            match = next((s for s in self.catalog if s["id"] == slug), None)
+            gh_url = str(match.get("github_url") or "") if match else ""
+            try:
+                hist = get_git_skill_history(self.skills_dir, slug=slug, limit=lim, github_url=gh_url)
+                self._send_json(hist, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Git history failed: {exc}"}, status=500)
+        elif path == "/api/git/changelog":
+            slug = (qs.get("skill", [""])[0] or qs.get("slug", [""])[0] or "").strip()
+            match = next((s for s in self.catalog if s["id"] == slug), None)
+            gh_url = str(match.get("github_url") or "") if match else ""
+            try:
+                md_text = generate_git_skill_changelog(self.skills_dir, slug=slug, github_url=gh_url)
+                self._send_json({"skill_id": slug, "changelog_markdown": md_text}, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Changelog generation failed: {exc}"}, status=500)
+        elif path == "/api/changes":
+            sid_f = qs.get("skill", [""])[0]
+            st_f = qs.get("status", [""])[0]
+            self._send_json({"change_requests": store.list_change_requests(skill_id=sid_f, status=st_f)})
+        elif path == "/api/airgap/audit":
+            html_out = render_portal_html(
+                self.catalog,
+                title=self.portal_title,
+                writable=False,
+                source_mode=self.source_mode,
+                defaults=self._get_defaults(),
+                iap_user=iap_user,
+                strict_csp=True,
+                storage_backend=backend_meta,
+            )
+            audit_res = audit_zero_cdn_and_csp(html_out, require_meta_csp=True, check_js_syntax=False)
+            audit_res["http_csp_header"] = STRICT_CSP_HEADER
+            self._send_json(audit_res)
         elif path == "/api/revisions":
             project = (qs.get("project", [""])[0] or self.default_project or "").strip()
             location = (qs.get("location", [""])[0] or self.default_location or "global").strip()
@@ -1574,7 +1680,39 @@ class PortalHandler(BaseHTTPRequestHandler):
             if match is None:
                 self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
             else:
-                self._send_json(scan_skill_bundle_security(match))
+                rep = scan_skill_bundle_security(match)
+                if (qs.get("format", ["json"])[0] or "json").strip().lower() == "sarif":
+                    sarif_bytes = (json.dumps(render_security_sarif(rep), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/sarif+json; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{slug}-security.sarif"')
+                    self.send_header("Content-Length", str(len(sarif_bytes)))
+                    self.end_headers()
+                    self.wfile.write(sarif_bytes)
+                else:
+                    self._send_json(rep)
+        elif path.startswith("/api/skill/") and path.endswith("/attestation.json"):
+            slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/attestation.json").strip("/"))
+            match = next((s for s in self.catalog if s["id"] == slug), None)
+            if match is None:
+                self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+                return
+            try:
+                raw_md = match.get("full_skill_md") or serialize_workflow_to_skill_md(match)
+                zbytes = build_skill_zip_bytes(
+                    slug=match["name"] or slug,
+                    skill_md_text=raw_md,
+                    extra_files=match.get("extra_files") or [],
+                )
+                signed = sign_skill_zip_bundle(
+                    slug=match["name"] or slug,
+                    zip_bytes=zbytes,
+                    signer_identity=iap_user or "agent-skill-studio",
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            self._send_json(signed)
         elif path.startswith("/api/skill/") and path.endswith("/export.zip"):
             slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/export.zip").strip("/"))
             match = next((s for s in self.catalog if s["id"] == slug), None)
@@ -1612,9 +1750,14 @@ class PortalHandler(BaseHTTPRequestHandler):
                 source_mode=self.source_mode,
                 defaults=self._get_defaults(),
                 iap_user=iap_user,
+                strict_csp=False,
+                storage_backend=backend_meta,
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", STRICT_CSP_HEADER)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -2355,6 +2498,350 @@ class PortalHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"GCP telemetry fetch failed: {exc}"}, status=502)
             return
 
+        if path == "/api/telemetry/otlp":
+            ok_r, actor, role = self._require_role("author", "telemetry_otlp", "telemetry")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                if isinstance(payload.get("content"), str):
+                    otlp_obj = json.loads(payload["content"])
+                elif isinstance(payload.get("otlp"), dict):
+                    otlp_obj = payload["otlp"]
+                else:
+                    otlp_obj = payload
+                events = parse_otlp_traces_to_telemetry(otlp_obj)
+                store = self._get_store()
+                n_ins = store.ingest_telemetry_events(events)
+                self._audit(actor, role, "telemetry_otlp", "telemetry", details={"ingested": n_ins})
+                report = analyze_runtime_telemetry(self.catalog, store.list_telemetry_events())
+                self._send_json(
+                    {"status": "ingested", "ingested_count": n_ins, "parsed_count": len(events), "report": report},
+                    status=200,
+                )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"OTLP telemetry ingest failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/eval/import-promptfoo":
+            try:
+                payload = self._read_json_body(max_bytes=8_000_000)
+                raw_content = str(payload.get("content") or "")
+                cases = import_promptfoo_dataset(raw_content, catalog=self.catalog)
+                self._send_json({"status": "imported", "count": len(cases), "cases": cases}, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Promptfoo import failed: {exc}"}, status=400)
+            return
+
+        if path == "/api/eval/import-otlp":
+            try:
+                payload = self._read_json_body(max_bytes=16_000_000)
+                if isinstance(payload.get("content"), str):
+                    otlp_obj = json.loads(payload["content"])
+                elif isinstance(payload.get("otlp"), dict):
+                    otlp_obj = payload["otlp"]
+                else:
+                    otlp_obj = payload
+                cases = convert_otlp_traces_to_eval_cases(otlp_obj, catalog=self.catalog)
+                self._send_json({"status": "imported", "count": len(cases), "cases": cases}, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"OTLP eval import failed: {exc}"}, status=400)
+            return
+
+        if path.startswith("/api/skill/") and path.endswith("/sign"):
+            slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/sign").strip("/"))
+            ok_r, actor, role = self._require_role("author", "skill_sign", slug)
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                match = next((s for s in self.catalog if s["id"] == slug), None)
+                raw_md = str(payload.get("full_skill_md") or "").strip()
+                extra_files = payload.get("extra_files")
+                if not raw_md:
+                    if match is None:
+                        self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+                        return
+                    raw_md = match.get("full_skill_md") or serialize_workflow_to_skill_md(match)
+                    if extra_files is None:
+                        extra_files = match.get("extra_files") or []
+                zbytes = build_skill_zip_bytes(
+                    slug=(match["name"] if match else slug) or slug,
+                    skill_md_text=raw_md,
+                    extra_files=extra_files or [],
+                )
+                signed = sign_skill_zip_bundle(
+                    slug=(match["name"] if match else slug) or slug,
+                    zip_bytes=zbytes,
+                    hmac_secret=str(payload.get("hmac_secret") or ""),
+                    signer_identity=actor or "agent-skill-studio",
+                )
+                self._audit(
+                    actor,
+                    role,
+                    "skill_sign",
+                    slug,
+                    details={"sha256": signed["sha256"][:16], "hmac_signed": signed["hmac_signed"]},
+                )
+                self._send_json(signed, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Bundle signing failed: {exc}"}, status=500)
+            return
+
+        if path.startswith("/api/skill/") and path.endswith("/verify"):
+            slug = urllib.parse.unquote(path.removeprefix("/api/skill/").removesuffix("/verify").strip("/"))
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                attestation = payload.get("attestation")
+                if not isinstance(attestation, dict):
+                    raise ValueError("Missing `attestation` JSON object to verify against.")
+                match = next((s for s in self.catalog if s["id"] == slug), None)
+                raw_md = str(payload.get("full_skill_md") or "").strip()
+                extra_files = payload.get("extra_files")
+                if not raw_md:
+                    if match is None:
+                        self._send_json({"error": f"Skill '{slug}' not found"}, status=404)
+                        return
+                    raw_md = match.get("full_skill_md") or serialize_workflow_to_skill_md(match)
+                    if extra_files is None:
+                        extra_files = match.get("extra_files") or []
+                zbytes = build_skill_zip_bytes(
+                    slug=(match["name"] if match else slug) or slug,
+                    skill_md_text=raw_md,
+                    extra_files=extra_files or [],
+                )
+                res = verify_skill_zip_signature(
+                    zip_bytes=zbytes,
+                    attestation=attestation,
+                    hmac_secret=str(payload.get("hmac_secret") or ""),
+                )
+                self._send_json(res, status=200 if res["verified"] else 422)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Signature verification failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/git/diff":
+            try:
+                payload = self._read_json_body()
+                slug = str(payload.get("skill") or payload.get("slug") or "").strip()
+                ref_a = str(payload.get("ref_a") or "HEAD").strip()
+                ref_b = str(payload.get("ref_b") or "WORKTREE").strip()
+                res = diff_git_skill_versions(
+                    self.skills_dir,
+                    slug=slug,
+                    ref_a=ref_a,
+                    ref_b=ref_b,
+                    parse_fn=parse_frontmatter,
+                    compile_fn=compile_skill_workflow,
+                )
+                self._send_json(res, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Git diff failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/git/release":
+            ok_r, actor, role = self._require_role("author", "git_release", "git")
+            if not ok_r:
+                return
+            if not self.writable or self.skills_dir is None:
+                self._send_json({"error": "Server is in read-only mode — Git release commit/tag is disabled"}, status=403)
+                return
+            try:
+                payload = self._read_json_body()
+                slug = str(payload.get("skill") or payload.get("slug") or "").strip()
+                bump = str(payload.get("bump") or "auto").strip()
+                explicit_version = str(payload.get("explicit_version") or payload.get("version") or "").strip()
+                commit_message = str(payload.get("commit_message") or "").strip()
+                create_tag = bool(payload.get("create_tag", True))
+                explicit_author = (actor or str(payload.get("author") or "")).strip()
+                author_email = explicit_author if "@" in explicit_author else ""
+                author_label = explicit_author or "local-author"
+
+                with self._lock:
+                    rel = release_git_skill_version(
+                        self.skills_dir,
+                        slug=slug,
+                        bump=bump,
+                        explicit_version=explicit_version,
+                        commit_message=commit_message,
+                        author_name=explicit_author,
+                        author_email=author_email,
+                        create_tag=create_tag,
+                        parse_fn=parse_frontmatter,
+                        compile_fn=compile_skill_workflow,
+                    )
+                    self._reload_catalog_locked()
+
+                store = self._get_store()
+                impact = rel.get("impact") or {}
+                apr = None
+                cr_status = "RELEASED"
+                if impact.get("requires_four_eyes"):
+                    apr = store.create_approval_request(
+                        skill_id=slug,
+                        action="git_release_breaking",
+                        target=rel.get("tag") or f"v{rel['version']}",
+                        summary=(
+                            f"Breaking Git release /{slug} v{rel['version']} "
+                            f"({'HITL REGRESSION' if impact.get('hitl_regression') else impact.get('risk_level', 'HIGH')})"
+                        ),
+                        payload={"commit_sha": rel["commit_sha"], "tag": rel["tag"], "impact": impact},
+                        requested_by=author_label,
+                    )
+                    cr_status = "PENDING_APPROVAL"
+
+                cr = store.create_change_request(
+                    skill_id=slug,
+                    summary=rel["commit_message"],
+                    author=author_label,
+                    from_version=rel["from_version"],
+                    to_version=rel["version"],
+                    bump_type=rel["bump_type"],
+                    git_commit=rel["commit_sha"],
+                    git_tag=rel["tag"],
+                    impact=impact,
+                    hitl_regression=bool(impact.get("hitl_regression")),
+                    approval_id=apr["id"] if apr else "",
+                    status=cr_status,
+                )
+                self._audit(
+                    actor,
+                    role,
+                    "git_release",
+                    slug,
+                    details={
+                        "version": rel["version"],
+                        "tag": rel["tag"],
+                        "change_request": cr["id"],
+                        "hitl_regression": bool(impact.get("hitl_regression")),
+                    },
+                )
+                self._send_json({"status": "released", "release": rel, "change_request": cr, "approval": apr}, status=201)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Git release failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/git/rollback":
+            ok_r, actor, role = self._require_role("approver", "git_rollback", "git")
+            if not ok_r:
+                return
+            if not self.writable or self.skills_dir is None:
+                self._send_json({"error": "Server is in read-only mode — Git rollback is disabled"}, status=403)
+                return
+            try:
+                payload = self._read_json_body()
+                slug = str(payload.get("skill") or payload.get("slug") or "").strip()
+                target_ref = str(payload.get("target_ref") or "").strip()
+                reason = str(payload.get("reason") or f"Rollback /{slug} to {target_ref}").strip()
+                with self._lock:
+                    rb = rollback_git_skill_version(self.skills_dir, slug=slug, target_ref=target_ref)
+                    self._reload_catalog_locked()
+                cr = self._get_store().create_change_request(
+                    skill_id=slug,
+                    summary=reason,
+                    author=actor or "local-approver",
+                    from_version="HEAD",
+                    to_version=rb["restored_version"],
+                    bump_type="ROLLBACK",
+                    git_commit=rb["resolved_sha"],
+                    git_tag=target_ref,
+                    impact={"rollback_to": target_ref},
+                    hitl_regression=False,
+                    status="ROLLED_BACK",
+                )
+                self._audit(
+                    actor,
+                    role,
+                    "git_rollback",
+                    slug,
+                    details={"target_ref": target_ref, "sha": rb["short_sha"], "change_request": cr["id"]},
+                )
+                self._send_json({"status": "rolled_back", "rollback": rb, "change_request": cr}, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Git rollback failed: {exc}"}, status=500)
+            return
+
+        if path == "/api/changes":
+            ok_r, actor, role = self._require_role("author", "change_create", "changes")
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                skill_id = str(payload.get("skill_id") or payload.get("slug") or "").strip()
+                summary = str(payload.get("summary") or "").strip()
+                if not skill_id or not summary:
+                    raise ValueError("`skill_id` and `summary` are required.")
+                store = self._get_store()
+                impact = payload.get("impact") if isinstance(payload.get("impact"), dict) else {}
+                hitl_reg = bool(payload.get("hitl_regression") or impact.get("hitl_regression"))
+                apr = None
+                st = str(payload.get("status") or "OPEN").strip().upper()
+                if payload.get("request_approval") or hitl_reg:
+                    apr = store.create_approval_request(
+                        skill_id=skill_id,
+                        action="change_request",
+                        target=str(payload.get("to_version") or "next"),
+                        summary=summary,
+                        payload={"impact": impact},
+                        requested_by=actor or str(payload.get("author") or "local-author"),
+                    )
+                    st = "PENDING_APPROVAL"
+                cr = store.create_change_request(
+                    skill_id=skill_id,
+                    summary=summary,
+                    author=actor or str(payload.get("author") or "local-author"),
+                    from_version=str(payload.get("from_version") or ""),
+                    to_version=str(payload.get("to_version") or ""),
+                    bump_type=str(payload.get("bump_type") or "PATCH"),
+                    git_commit=str(payload.get("git_commit") or ""),
+                    git_tag=str(payload.get("git_tag") or ""),
+                    impact=impact,
+                    hitl_regression=hitl_reg,
+                    approval_id=apr["id"] if apr else str(payload.get("approval_id") or ""),
+                    status=st,
+                )
+                self._audit(actor, role, "change_create", cr["id"], details={"skill_id": skill_id, "status": cr["status"]})
+                self._send_json({"status": "created", "change_request": cr, "approval": apr}, status=201)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Change request creation failed: {exc}"}, status=500)
+            return
+
+        if path.startswith("/api/changes/") and path.endswith("/status"):
+            cr_id = urllib.parse.unquote(path.removeprefix("/api/changes/").removesuffix("/status").strip("/"))
+            ok_r, actor, role = self._require_role("approver", "change_update", cr_id)
+            if not ok_r:
+                return
+            try:
+                payload = self._read_json_body()
+                updated = self._get_store().update_change_request(cr_id, payload)
+                self._audit(actor, role, "change_update", cr_id, details={"status": updated["status"]})
+                self._send_json({"status": "updated", "change_request": updated}, status=200)
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Change request update failed: {exc}"}, status=500)
+            return
+
         if path == "/api/import/upload":
             try:
                 payload = self._read_json_body(max_bytes=16_000_000)
@@ -2590,10 +3077,31 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("READ_ONLY", "").lower() in ("1", "true", "yes"),
         help="Disable local disk writes (Studio remains active with .zip / SKILL.md export)",
     )
+    p_serve.add_argument(
+        "--storage",
+        choices=["sqlite", "firestore"],
+        default=os.environ.get("SKILL_STUDIO_STORAGE", "sqlite"),
+        help="Governance persistence backend: local SQLite WAL or Cloud Firestore HA",
+    )
+    p_serve.add_argument(
+        "--firestore-project",
+        default=os.environ.get("FIRESTORE_PROJECT", ""),
+        help="GCP Project ID for Cloud Firestore backend (falls back to --project / GCP_PROJECT)",
+    )
+    p_serve.add_argument(
+        "--firestore-database",
+        default=os.environ.get("FIRESTORE_DATABASE", "(default)"),
+        help="Cloud Firestore database ID (Standard or Enterprise named DB)",
+    )
 
     p_export = sub.add_parser("export", help="Generate a standalone zero-CDN HTML portal (Viewer + DAG Studio)")
     add_common_flags(p_export)
     p_export.add_argument("--out", required=True, help="Output HTML file path")
+    p_export.add_argument(
+        "--strict-csp",
+        action="store_true",
+        help="Embed strict offline air-gapped Content-Security-Policy meta header (connect-src 'none')",
+    )
 
     p_check = sub.add_parser("check", help="Audit Agent Registry / agentskills.io compliance & DAG acyclicity")
     add_common_flags(p_check)
@@ -2612,22 +3120,70 @@ def main(argv: list[str] | None = None) -> int:
 
     p_sec = sub.add_parser(
         "security",
-        help="Run multi-file static security scan (Python AST, SAST, secrets, prompt-injection) & CI/CD gate",
+        help="Run multi-file static security scan (AST, SAST, secrets, prompt-injection), SARIF export & .zip signing",
     )
     add_common_flags(p_sec)
-    p_sec.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
+    p_sec.add_argument("--format", choices=["text", "json", "sarif"], default="text", help="Output format")
+    p_sec.add_argument("--sarif-out", default="", help="Write SARIF v2.1.0 report to file (GitHub Security / GitLab SAST)")
+    p_sec.add_argument("--sign-out", default="", help="Directory to write signed skill .zip bundles, .sha256, and in-toto attestations")
+    p_sec.add_argument("--cosign-key", default="", help="Optional Cosign key URI/path (`cosign sign-blob`)")
+    p_sec.add_argument("--use-cosign", action="store_true", help="Attempt keyless/keyed Cosign blob signing when `cosign` is on PATH")
+    p_sec.add_argument(
+        "--hmac-secret",
+        default=os.environ.get("SKILL_STUDIO_SIGNING_SECRET", ""),
+        help="Optional HMAC-SHA256 signing secret (or set SKILL_STUDIO_SIGNING_SECRET)",
+    )
     p_sec.add_argument("--strict", action="store_true", help="Also fail on MEDIUM/LOW warnings")
 
     p_eval = sub.add_parser(
         "eval",
-        help="Run Golden Eval Suite (prompt routing, tool contract, HITL, DAG acyclicity) & CI/CD gate",
+        help="Run Golden Eval Suite (offline / Vertex AI Gemini) with Promptfoo & OpenTelemetry (OTLP) interop",
     )
     add_common_flags(p_eval)
     p_eval.add_argument("--eval-file", default="", help="Optional JSON file containing golden test cases")
+    p_eval.add_argument("--import-promptfoo", default="", help="Import test cases from a Promptfoo YAML/JSON config file")
+    p_eval.add_argument("--import-otlp", default="", help="Promote runtime OTLP JSON trace spans into golden eval cases")
+    p_eval.add_argument("--export-promptfoo", default="", help="Export golden eval cases to a Promptfoo YAML config file")
     p_eval.add_argument("--mode", choices=["deterministic", "vertex_llm"], default="deterministic")
     p_eval.add_argument("--model", default="gemini-2.5-flash")
     p_eval.add_argument("--min-pass-rate", type=float, default=90.0, help="Exit with code 1 if pass rate < threshold")
     p_eval.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
+
+    p_airgap = sub.add_parser(
+        "airgap",
+        help="Build a verified Zero-CDN + Strict-CSP offline deployment bundle (HTML + signed .zip + SARIF/Sprawl/Eval)",
+    )
+    add_common_flags(p_airgap)
+    p_airgap.add_argument("--out-dir", required=True, help="Output directory for the air-gapped release bundle")
+    p_airgap.add_argument(
+        "--sign-secret",
+        default=os.environ.get("SKILL_STUDIO_SIGNING_SECRET", ""),
+        help="Optional HMAC-SHA256 secret to sign every skill .zip bundle",
+    )
+    p_airgap.add_argument("--cosign-key", default="", help="Optional Cosign key URI/path for bundle signing")
+    p_airgap.add_argument("--no-verify", action="store_true", help="Skip strict Zero-CDN/CSP/JS verification gate")
+    p_airgap.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
+
+    p_git = sub.add_parser(
+        "git",
+        help="Git-backed skill version governance (history, semantic diff, SemVer release/tag, rollback, changelog)",
+    )
+    add_common_flags(p_git)
+    p_git.add_argument("--skill", required=True, help="Skill slug (kebab-case directory name under --skills-dir)")
+    p_git.add_argument(
+        "--action",
+        choices=["history", "diff", "changelog", "release", "rollback"],
+        default="history",
+        help="Git governance action to execute",
+    )
+    p_git.add_argument("--ref-a", default="HEAD", help="Base Git ref for diff (default: HEAD)")
+    p_git.add_argument("--ref-b", default="WORKTREE", help="Target Git ref for diff (default: WORKTREE)")
+    p_git.add_argument("--target-ref", default="", help="Target Git commit or SemVer tag for rollback")
+    p_git.add_argument("--bump", choices=["auto", "MAJOR", "MINOR", "PATCH"], default="auto", help="SemVer bump strategy for release")
+    p_git.add_argument("--version", default="", help="Explicit SemVer version for release (overrides --bump)")
+    p_git.add_argument("--message", default="", help="Commit message for release")
+    p_git.add_argument("--no-tag", action="store_true", help="Skip creating annotated skill/<slug>/vX.Y.Z tag on release")
+    p_git.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
 
     args = parser.parse_args(argv)
     if args.cmd is None:
@@ -2639,21 +3195,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "export":
         out_path = pathlib.Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            render_portal_html(
-                catalog,
-                title=args.title,
-                writable=False,
-                source_mode=args.source,
-                defaults={
-                    "project": args.project or "",
-                    "location": args.location or "global",
-                    "engine_id": args.engine_id or "global-gemini-enterprise",
-                },
-            ),
-            encoding="utf-8",
+        html_out = render_portal_html(
+            catalog,
+            title=args.title,
+            writable=False,
+            source_mode=args.source,
+            defaults={
+                "project": args.project or "",
+                "location": args.location or "global",
+                "engine_id": args.engine_id or "global-gemini-enterprise",
+            },
+            strict_csp=bool(getattr(args, "strict_csp", False)),
         )
-        print(f"Exported: {out_path} ({len(catalog)} skill(s), {out_path.stat().st_size} bytes)")
+        out_path.write_text(html_out, encoding="utf-8")
+        csp_tag = " [strict-csp]" if getattr(args, "strict_csp", False) else ""
+        print(f"Exported: {out_path} ({len(catalog)} skill(s), {out_path.stat().st_size} bytes){csp_tag}")
         return 0
 
     if args.cmd == "check":
@@ -2681,8 +3237,48 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "security":
         report = scan_catalog_security(catalog)
-        if args.format == "json":
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+        sarif_obj = render_security_sarif(report)
+        if args.sarif_out:
+            sarif_p = pathlib.Path(args.sarif_out)
+            sarif_p.parent.mkdir(parents=True, exist_ok=True)
+            sarif_p.write_text(json.dumps(sarif_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        signed_items: list[dict[str, Any]] = []
+        if args.sign_out:
+            sign_dir = pathlib.Path(args.sign_out)
+            sign_dir.mkdir(parents=True, exist_ok=True)
+            for s in catalog:
+                slug = str(s.get("name") or s.get("id") or "skill")
+                raw_md = str(s.get("full_skill_md") or serialize_workflow_to_skill_md(s))
+                zbytes = build_skill_zip_bytes(slug=slug, skill_md_text=raw_md, extra_files=s.get("extra_files") or [])
+                sig_res = sign_skill_zip_bundle(
+                    slug=slug,
+                    zip_bytes=zbytes,
+                    output_dir=sign_dir,
+                    cosign_key=args.cosign_key,
+                    use_cosign=bool(args.use_cosign or args.cosign_key),
+                    hmac_secret=args.hmac_secret,
+                    signer_identity="skill-studio-cli",
+                )
+                signed_items.append(sig_res)
+
+        if args.format == "sarif":
+            print(json.dumps(sarif_obj, ensure_ascii=False, indent=2))
+        elif args.format == "json":
+            out_payload = dict(report)
+            if signed_items:
+                out_payload["signed_bundles"] = [
+                    {
+                        "slug": x["slug"],
+                        "sha256": x["sha256"],
+                        "bytes": x["bytes"],
+                        "hmac_signed": x["hmac_signed"],
+                        "cosign_status": x["cosign_status"],
+                        "written_files": x["written_files"],
+                    }
+                    for x in signed_items
+                ]
+            print(json.dumps(out_payload, ensure_ascii=False, indent=2))
         else:
             print(
                 f"Skill Security Audit: [{report['status']}] Score {report['score']}/100 — "
@@ -2693,6 +3289,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [{item['status']}] /{item['skill_name']} (score {item['score']}/100, {item['files_scanned']} file(s))")
                 for f in item["findings"]:
                     print(f"       ↳ [{f['severity']}] {f['file']}:{f['line']} {f['rule']} — {f['message']}")
+            if args.sarif_out:
+                print(f"SARIF v2.1.0 written to: {args.sarif_out}")
+            if signed_items:
+                print(f"Signed {len(signed_items)} skill bundle(s) into {args.sign_out}:")
+                for x in signed_items:
+                    print(
+                        f"  [SIGNED] {x['slug']}.zip sha256={x['sha256'][:16]}… "
+                        f"hmac={x['hmac_signed']} cosign={x['cosign_status']}"
+                    )
         if report["status"] == "FAIL":
             return 1
         if args.strict and report["total_findings"] > 0:
@@ -2701,9 +3306,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "eval":
         custom_cases: list[dict[str, Any]] | None = None
-        if args.eval_file:
+        if args.import_promptfoo:
+            pf_raw = pathlib.Path(args.import_promptfoo).read_text(encoding="utf-8")
+            custom_cases = import_promptfoo_dataset(pf_raw, catalog=catalog)
+        elif args.import_otlp:
+            otlp_raw = json.loads(pathlib.Path(args.import_otlp).read_text(encoding="utf-8"))
+            custom_cases = convert_otlp_traces_to_eval_cases(otlp_raw, catalog=catalog)
+        elif args.eval_file:
             raw_eval = json.loads(pathlib.Path(args.eval_file).read_text(encoding="utf-8"))
             custom_cases = raw_eval.get("cases") if isinstance(raw_eval, dict) else raw_eval
+
+        if args.export_promptfoo:
+            pf_out = pathlib.Path(args.export_promptfoo)
+            pf_out.parent.mkdir(parents=True, exist_ok=True)
+            pf_out.write_text(export_eval_to_promptfoo_yaml(catalog, cases=custom_cases), encoding="utf-8")
+
         report = run_skill_eval_suite(
             catalog=catalog,
             test_cases=custom_cases,
@@ -2723,7 +3340,110 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [{r['status']}] {r['id']} -> expected /{r['expected_skill']}, got /{r['actual_skill'] or 'NONE'} ({r['score_pct']}%)")
                 for fl in r["failures"]:
                     print(f"       ↳ {fl}")
+            if args.export_promptfoo:
+                print(f"Promptfoo YAML exported to: {args.export_promptfoo}")
         return 1 if report["pass_rate_pct"] < float(args.min_pass_rate) else 0
+
+    if args.cmd == "airgap":
+        res = build_airgap_deployment_bundle(
+            catalog=catalog,
+            out_dir=args.out_dir,
+            render_html_fn=render_portal_html,
+            title=args.title,
+            sign_secret=args.sign_secret,
+            cosign_key=args.cosign_key,
+            verify=not args.no_verify,
+        )
+        if args.format == "json":
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            mf = res["manifest"]
+            print(
+                f"Air-Gap Bundle Built: {res['out_dir']} — {mf['skills_count']} skill(s), "
+                f"{res['artifacts_count']} artifact(s), CSP/Zero-CDN={mf['csp_audit']['status']}, "
+                f"Security={mf['security_status']}, Sprawl={mf['sprawl_health_score']}/100, "
+                f"Eval={mf['eval_pass_rate_pct']}%"
+            )
+            print(f"  Manifest: {res['manifest_path']}")
+        return 0
+
+    if args.cmd == "git":
+        skills_path = pathlib.Path(args.skills_dir).resolve()
+        slug = args.skill.strip()
+        if args.action == "history":
+            data = get_git_skill_history(skills_path, slug=slug)
+            if args.format == "json":
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Git History /{slug} ({data['mode']} · branch={data['branch']} · "
+                    f"latest=v{data['latest_version']} · dirty={data['is_dirty']})"
+                )
+                for c in data["commits"]:
+                    t_lbl = f" [{', '.join(c['tags'])}]" if c["tags"] else ""
+                    print(f"  {c['short_sha']} ({c['date'][:10]}){t_lbl} — {c['subject']} ({c['author']})")
+            return 0
+        if args.action == "diff":
+            data = diff_git_skill_versions(
+                skills_path,
+                slug=slug,
+                ref_a=args.ref_a,
+                ref_b=args.ref_b,
+                parse_fn=parse_frontmatter,
+                compile_fn=compile_skill_workflow,
+            )
+            if args.format == "json":
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                imp = data["impact"]
+                print(
+                    f"Git Semantic Diff /{slug} ({args.ref_a} -> {args.ref_b}): "
+                    f"Risk={imp.get('risk_level')} Bump={imp.get('recommended_bump')} "
+                    f"Next=v{imp.get('recommended_next_version')} HITL_Regression={imp.get('hitl_regression')}"
+                )
+                for b in imp.get("breaking_changes") or []:
+                    print(f"  [BREAKING] {b}")
+                for ft in imp.get("feature_changes") or []:
+                    print(f"  [FEATURE]  {ft}")
+                print(data["diff"]["diff_text"])
+            return 0
+        if args.action == "changelog":
+            md = generate_git_skill_changelog(skills_path, slug=slug)
+            if args.format == "json":
+                print(json.dumps({"skill_id": slug, "changelog_markdown": md}, ensure_ascii=False, indent=2))
+            else:
+                print(md, end="")
+            return 0
+        if args.action == "release":
+            rel = release_git_skill_version(
+                skills_path,
+                slug=slug,
+                bump=args.bump,
+                explicit_version=args.version,
+                commit_message=args.message,
+                create_tag=not args.no_tag,
+                parse_fn=parse_frontmatter,
+                compile_fn=compile_skill_workflow,
+            )
+            if args.format == "json":
+                print(json.dumps(rel, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Released /{slug} v{rel['from_version']} -> v{rel['version']} ({rel['bump_type']}) "
+                    f"commit={rel['short_sha']} tag={rel['tag'] or 'none'}"
+                )
+            return 0
+        if args.action == "rollback":
+            if not args.target_ref:
+                raise ValueError("--target-ref is required for `--action rollback`.")
+            rb = rollback_git_skill_version(skills_path, slug=slug, target_ref=args.target_ref)
+            if args.format == "json":
+                print(json.dumps(rb, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Rolled back /{slug} to {rb['target_ref']} ({rb['short_sha']}, restored v{rb['restored_version']})"
+                )
+            return 0
 
     if args.cmd == "sprawl":
         known_tools = [t.strip() for t in re.split(r"[,\s]+", args.known_tools or "") if t.strip()]
@@ -2766,12 +3486,16 @@ def main(argv: list[str] | None = None) -> int:
     PortalHandler.default_engine_id = args.engine_id or "global-gemini-enterprise"
     PortalHandler.skills_dir = pathlib.Path(args.skills_dir).resolve() if args.source == "local" else None
     PortalHandler.writable = bool(args.source == "local" and not args.read_only)
+    PortalHandler.storage_backend = getattr(args, "storage", os.environ.get("SKILL_STUDIO_STORAGE", "sqlite"))
+    PortalHandler.firestore_project = getattr(args, "firestore_project", os.environ.get("FIRESTORE_PROJECT", ""))
+    PortalHandler.firestore_database = getattr(args, "firestore_database", os.environ.get("FIRESTORE_DATABASE", "(default)"))
     PortalHandler.skillops_store = None
     PortalHandler._apply_custom_taxonomy_to_catalog()
     PortalHandler._ensure_index()
     server = ThreadingHTTPServer(("0.0.0.0", args.port), PortalHandler)
     mode_lbl = "local write enabled" if PortalHandler.writable else "cloud / read-only + live connectors"
-    print(f"Skill Studio listening on http://0.0.0.0:{args.port} ({len(catalog)} skill(s), {mode_lbl})")
+    storage_lbl = PortalHandler._get_store().backend_info().get("backend", "sqlite")
+    print(f"Skill Studio listening on http://0.0.0.0:{args.port} ({len(catalog)} skill(s), {mode_lbl}, storage={storage_lbl})")
     server.serve_forever()
     return 0
 

@@ -8,6 +8,9 @@ version = "1.0.0"
 description = "Visual Acyclic DAG Editor, Dry-Run Simulator, and Governance Workbench for agentskills.io & Google Cloud Agent Registry"
 readme = "README.md"
 license = { text = "Apache-2.0" }
+authors = [
+    { name = "Julien MIQUEL", email = "julienmiquel@google.com" },
+]
 requires-python = ">=3.11"
 keywords = [
     "agentskills",
