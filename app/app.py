@@ -65,6 +65,7 @@ from connectors import (  # noqa: E402
 )
 from dag_engine import (  # noqa: E402
     KEBAB_RE,
+    RESERVED_SLUGS,
     VALID_NODE_KINDS,
     build_skill_zip_bytes,
     delete_skill_from_directory,
@@ -1165,7 +1166,7 @@ def load_skills_from_directory(
     seen_slugs: set[str] = set()
 
     for entry in sorted(skills_dir.iterdir()):
-        if entry.name.startswith(".") or entry.name == "dist":
+        if entry.name.startswith(".") or entry.name in RESERVED_SLUGS:
             continue
         if entry.is_dir():
             skill_md = entry / "SKILL.md"
@@ -3170,6 +3171,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         slug = urllib.parse.unquote(path.removeprefix("/api/skill/").strip("/"))
+        if not KEBAB_RE.match(slug) or slug.lower() in RESERVED_SLUGS:
+            self._send_json({"error": f"Invalid skill identifier: '{slug}'"}, status=400)
+            return
         try:
             with self._lock:
                 removed = delete_skill_from_directory(self.skills_dir, slug)

@@ -19,6 +19,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+RESERVED_SLUGS = frozenset({"dist"})
 NODE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 
 VALID_NODE_KINDS = frozenset(
@@ -637,12 +638,12 @@ def save_skill_to_directory(
 
 def delete_skill_from_directory(skills_dir: pathlib.Path, slug: str) -> bool:
     """Safely deletes `<skills_dir>/<slug>/` and `<skills_dir>/dist/<slug>.zip`."""
-    if not slug or len(slug) > 64 or not KEBAB_RE.match(slug):
+    if not slug or len(slug) > 64 or not KEBAB_RE.match(slug) or slug.lower() in RESERVED_SLUGS:
         raise ValueError(f"Invalid skill identifier: '{slug}'")
 
     base = skills_dir.resolve()
     target_dir = (base / slug).resolve()
-    if target_dir.parent != base:
+    if target_dir.parent != base or target_dir == (base / "dist").resolve():
         raise ValueError("Target path is outside the allowed skills directory")
 
     removed = False
