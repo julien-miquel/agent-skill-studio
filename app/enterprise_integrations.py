@@ -39,7 +39,12 @@ import uuid
 import zipfile
 from typing import Any, Callable
 
-from connectors import CATEGORY_LABELS, CATEGORY_RULES, _get_gcp_access_token, _validate_safe_https_url
+import connectors
+from connectors import CATEGORY_LABELS, CATEGORY_RULES, _get_gcp_access_token
+
+
+def _validate_safe_https_url(raw_url: str) -> str:
+    return connectors._validate_safe_https_url(raw_url)
 from dag_engine import KEBAB_RE, build_skill_zip_bytes
 from skillops_engine import (
     DEFAULT_MCP_TOOLS,

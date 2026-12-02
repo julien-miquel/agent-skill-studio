@@ -48,7 +48,12 @@ import urllib.parse
 import uuid
 from typing import Any
 
-from connectors import CATEGORY_LABELS, CATEGORY_RULES, _validate_safe_https_url
+import connectors
+from connectors import CATEGORY_LABELS, CATEGORY_RULES
+
+
+def _validate_safe_https_url(raw_url: str) -> str:
+    return connectors._validate_safe_https_url(raw_url)
 from sprawl_engine import analyze_catalog_sprawl, simulate_prompt_routing
 
 ROLE_LEVELS: dict[str, int] = {

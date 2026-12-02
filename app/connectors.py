@@ -36,6 +36,12 @@ import uuid
 import zipfile
 from typing import Any, Callable
 
+import requests
+import requests.adapters
+import urllib3
+import urllib3.connection
+import urllib3.connectionpool
+
 AR_BASE = "https://agentregistry.googleapis.com/v1alpha"
 MAX_DOWNLOAD_BYTES = 10_485_760  # 10 MB safety ceiling
 
@@ -1362,25 +1368,118 @@ def ingest_uploaded_payload(
     return records
 
 
+def _validate_ip_address(ip_str: str, host: str = "") -> None:
+    """Verifies that an IP address is a public, routable IP address."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError as exc:
+        raise ValueError(f"Invalid IP address ({ip_str}) for host '{host}': {exc}") from exc
+    if getattr(ip_obj, "ipv4_mapped", None):
+        mapped = ip_obj.ipv4_mapped
+        if (
+            mapped.is_private
+            or mapped.is_loopback
+            or mapped.is_link_local
+            or mapped.is_reserved
+            or mapped.is_multicast
+            or mapped.is_unspecified
+        ):
+            raise ValueError(f"Blocked non-public IP address ({ip_str}) for host '{host}'.")
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    ):
+        raise ValueError(f"Blocked non-public IP address ({ip_str}) for host '{host}'.")
+
+
+def _resolve_and_validate_host(host: str, port: int = 443) -> list[str]:
+    """Resolves hostname and verifies that all resolved IPs are safe public addresses."""
+    h = host.strip().lower().strip("[]")
+    if (
+        h in ("localhost", "metadata.google.internal", "metadata")
+        or h.endswith(".localhost")
+        or h.endswith(".internal")
+        or h.endswith(".local")
+    ):
+        raise ValueError(f"Disallowed host for remote import: '{h}'.")
+    try:
+        infos = socket.getaddrinfo(h, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve hostname '{h}': {exc}") from exc
+    valid_ips: list[str] = []
+    for info in infos:
+        ip_str = info[4][0]
+        _validate_ip_address(ip_str, h)
+        if ip_str not in valid_ips:
+            valid_ips.append(ip_str)
+    if not valid_ips:
+        raise ValueError(f"No valid IP addresses found for host '{h}'.")
+    return valid_ips
+
+
 def _validate_safe_https_url(raw_url: str) -> str:
     """Blocks non-HTTPS URLs and private/loopback/link-local/metadata IPs (SSRF protection)."""
     url = raw_url.strip()
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Only public `https://` URLs are allowed for remote skill import.")
-    host = parsed.hostname.lower()
-    if host in ("localhost", "metadata.google.internal", "metadata"):
-        raise ValueError(f"Disallowed host for remote import: '{host}'.")
-    try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as exc:
-        raise ValueError(f"Could not resolve hostname '{host}': {exc}") from exc
-    for info in infos:
-        ip_str = info[4][0]
-        ip_obj = ipaddress.ip_address(ip_str)
-        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
-            raise ValueError(f"Blocked non-public IP address ({ip_str}) for host '{host}'.")
+    port = parsed.port or 443
+    _resolve_and_validate_host(parsed.hostname, port)
     return url
+
+
+class SafeHTTPSConnection(urllib3.connection.HTTPSConnection):
+    """HTTPS connection that pins to a pre-validated public IP address to prevent DNS rebinding / TOCTOU."""
+
+    def _new_conn(self) -> socket.socket:
+        port = self.port or 443
+        valid_ips = _resolve_and_validate_host(self.host, port)
+        self._dns_host = valid_ips[0]
+        return super()._new_conn()
+
+
+class SafeHTTPSConnectionPool(urllib3.connectionpool.HTTPSConnectionPool):
+    ConnectionCls = SafeHTTPSConnection
+
+
+class SafeAdapter(requests.adapters.HTTPAdapter):
+    """Adapter configuring SafeHTTPSConnectionPool for HTTPS requests."""
+
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme["https"] = SafeHTTPSConnectionPool
+
+
+class BlockedHTTPAdapter(requests.adapters.HTTPAdapter):
+    """Rejects all unencrypted HTTP requests."""
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        raise ValueError("Only public `https://` URLs are allowed for remote skill import.")
+
+
+class SafeSession(requests.Session):
+    """Requests Session that validates redirect URLs and enforces IP pinning / SSRF protection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_redirects = 10
+        self.mount("https://", SafeAdapter())
+        self.mount("http://", BlockedHTTPAdapter())
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        if not request.url:
+            raise ValueError("Missing request URL for remote import.")
+        _validate_safe_https_url(str(request.url))
+        return super().send(request, **kwargs)
+
+
+def _create_safe_session() -> SafeSession:
+    """Creates a new requests.Session configured with SSRF protection, IP pinning, and safe redirects."""
+    return SafeSession()
 
 
 def _normalize_github_url(url: str) -> tuple[str, dict[str, str] | None]:
@@ -1430,29 +1529,30 @@ def _import_github_tree_recursive(
 
     gh_headers = _github_headers()
     resolved_branch = branch
-    if not resolved_branch:
-        meta_url = f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
-        _validate_safe_https_url(meta_url)
-        mr = requests.get(meta_url, headers=gh_headers, timeout=15)
-        if mr.ok:
-            resolved_branch = str(mr.json().get("default_branch") or "main")
-        else:
-            resolved_branch = "main"
+    with _create_safe_session() as gh_sess:
+        if not resolved_branch:
+            meta_url = f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
+            _validate_safe_https_url(meta_url)
+            mr = gh_sess.get(meta_url, headers=gh_headers, timeout=15)
+            if mr.ok:
+                resolved_branch = str(mr.json().get("default_branch") or "main")
+            else:
+                resolved_branch = "main"
 
-    tree_url = (
-        f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
-        f"/git/trees/{urllib.parse.quote(resolved_branch)}?recursive=1"
-    )
-    _validate_safe_https_url(tree_url)
-    tr = requests.get(tree_url, headers=gh_headers, timeout=20)
-    if tr.status_code == 404 and not branch and resolved_branch == "main":
-        resolved_branch = "master"
         tree_url = (
             f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
-            "/git/trees/master?recursive=1"
+            f"/git/trees/{urllib.parse.quote(resolved_branch)}?recursive=1"
         )
-        tr = requests.get(tree_url, headers=gh_headers, timeout=20)
-    tr.raise_for_status()
+        _validate_safe_https_url(tree_url)
+        tr = gh_sess.get(tree_url, headers=gh_headers, timeout=20)
+        if tr.status_code == 404 and not branch and resolved_branch == "main":
+            resolved_branch = "master"
+            tree_url = (
+                f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
+                "/git/trees/master?recursive=1"
+            )
+            tr = gh_sess.get(tree_url, headers=gh_headers, timeout=20)
+        tr.raise_for_status()
     tree_entries = tr.json().get("tree") or []
 
     prefix_slash = f"{subpath}/" if subpath else ""
@@ -1504,7 +1604,7 @@ def _import_github_tree_recursive(
                 break
 
     _validate_safe_https_url("https://raw.githubusercontent.com/")
-    raw_sess = requests.Session()
+    raw_sess = _create_safe_session()
     raw_sess.headers.update({"User-Agent": "google-cloud-skill-viewer-dag-studio"})
 
     def _raw_url(rel_path: str) -> str:
@@ -1608,16 +1708,17 @@ def import_skills_from_url(
         )
 
     # Direct raw SKILL.md or .zip URL
-    resp = requests.get(norm_url, headers={"User-Agent": "google-cloud-skill-viewer-dag-studio"}, timeout=20, stream=True)
-    resp.raise_for_status()
-    chunks: list[bytes] = []
-    total = 0
-    for chunk in resp.iter_content(chunk_size=65536):
-        total += len(chunk)
-        if total > MAX_DOWNLOAD_BYTES:
-            raise ValueError("Remote skill download exceeded 10 MB size ceiling.")
-        chunks.append(chunk)
-    content = b"".join(chunks)
+    with _create_safe_session() as sess:
+        resp = sess.get(norm_url, headers={"User-Agent": "google-cloud-skill-viewer-dag-studio"}, timeout=20, stream=True)
+        resp.raise_for_status()
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise ValueError("Remote skill download exceeded 10 MB size ceiling.")
+            chunks.append(chunk)
+        content = b"".join(chunks)
 
     parsed_path = pathlib.PurePosixPath(urllib.parse.urlsplit(norm_url).path)
     host_lbl = urllib.parse.urlsplit(norm_url).hostname or "url"
