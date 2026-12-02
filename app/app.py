@@ -3122,7 +3122,7 @@ class PortalHandler(BaseHTTPRequestHandler):
             return
 
         orig_slug = urllib.parse.unquote(path.removeprefix("/api/skill/").strip("/"))
-        if not KEBAB_RE.match(orig_slug):
+        if not KEBAB_RE.match(orig_slug) or orig_slug.lower() in RESERVED_SLUGS:
             self._send_json({"error": f"Invalid skill identifier: '{orig_slug}'"}, status=400)
             return
 

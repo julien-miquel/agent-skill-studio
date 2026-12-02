@@ -2020,6 +2020,76 @@ class AgentSkillStudioTest(unittest.TestCase):
                 DirectMockHandler.iap_public_key = None
                 DirectMockHandler.skillops_store = None
 
+    def test_reserved_dist_slug_collision_and_artifact_corruption(self) -> None:
+        import dag_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            dist_dir = tmp_path / "dist"
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            legit_zip = dist_dir / "legit-skill.zip"
+            legit_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            # Direct dag_engine function calls
+            for bad_slug in ["dist", "DIST", "dist/sub"]:
+                with self.assertRaises(ValueError):
+                    dag_engine.save_skill_to_directory(tmp_path, {"name": bad_slug, "raw_full_markdown": "# Dist"})
+                with self.assertRaises(ValueError):
+                    dag_engine.save_skill_to_directory(tmp_path, {"id": bad_slug, "raw_full_markdown": "# Dist"})
+                with self.assertRaises(ValueError):
+                    dag_engine.build_skill_zip_bytes(bad_slug, "# Dist")
+                with self.assertRaises(ValueError):
+                    dag_engine.delete_skill_from_directory(tmp_path, bad_slug)
+
+            # Ensure dist directory was not corrupted
+            self.assertTrue(dist_dir.is_dir())
+            self.assertTrue(legit_zip.exists())
+            self.assertFalse((dist_dir / "SKILL.md").exists())
+            self.assertFalse((dist_dir / "dist.zip").exists())
+
+            # HTTP API endpoints
+            class DirectMockHandler(app.PortalHandler):
+                def __init__(self, method: str, path: str, body: dict | None = None) -> None:
+                    self.command = method
+                    self.path = path
+                    self.requestline = f"{method} {path} HTTP/1.1"
+                    self.request_version = "HTTP/1.1"
+                    self.close_connection = True
+                    body_bytes = json.dumps(body).encode("utf-8") if body is not None else b""
+                    self.rfile = io.BytesIO(body_bytes)
+                    self.wfile = io.BytesIO()
+                    self.headers = {"Content-Length": str(len(body_bytes)), "Content-Type": "application/json"}
+                    if method == "POST":
+                        self.do_POST()
+                    elif method == "PUT":
+                        self.do_PUT()
+                    elif method == "DELETE":
+                        self.do_DELETE()
+
+            DirectMockHandler.skills_dir = tmp_path
+            DirectMockHandler.writable = True
+            DirectMockHandler.catalog = []
+
+            # POST /api/skills with name="dist"
+            h_post = DirectMockHandler("POST", "/api/skills", {"name": "dist", "raw_full_markdown": "# Corrupt"})
+            resp_post = h_post.wfile.getvalue().decode("utf-8")
+            self.assertIn("400 Bad Request", resp_post)
+            self.assertFalse((dist_dir / "SKILL.md").exists())
+            self.assertFalse((dist_dir / "dist.zip").exists())
+            self.assertTrue(legit_zip.exists())
+
+            # PUT /api/skill/dist
+            h_put = DirectMockHandler("PUT", "/api/skill/dist", {"raw_full_markdown": "# Overwrite"})
+            resp_put = h_put.wfile.getvalue().decode("utf-8")
+            self.assertIn("400 Bad Request", resp_put)
+
+            # DELETE /api/skill/dist
+            h_del = DirectMockHandler("DELETE", "/api/skill/dist", None)
+            resp_del = h_del.wfile.getvalue().decode("utf-8")
+            self.assertIn("400 Bad Request", resp_del)
+            self.assertTrue(dist_dir.is_dir())
+            self.assertTrue(legit_zip.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

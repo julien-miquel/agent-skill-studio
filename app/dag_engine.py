@@ -549,7 +549,7 @@ def build_skill_zip_bytes(
     extra_files: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """Builds a compliant `agentskills.io` `.zip` package in memory (`<slug>/SKILL.md` + extras)."""
-    if not slug or len(slug) > 64 or not KEBAB_RE.match(slug):
+    if not slug or len(slug) > 64 or not KEBAB_RE.match(slug) or slug.lower() in RESERVED_SLUGS:
         raise ValueError(f"Invalid skill identifier (kebab-case <= 64 required): '{slug}'")
 
     buf = io.BytesIO()
@@ -575,12 +575,12 @@ def save_skill_to_directory(
 ) -> tuple[str, pathlib.Path, pathlib.Path]:
     """Validates and persists a skill (`SKILL.md` + extra files + `dist/<slug>.zip`) to disk."""
     slug = str(payload.get("name") or payload.get("id") or "").strip().lower()
-    if not slug or len(slug) > 64 or not KEBAB_RE.match(slug):
+    if not slug or len(slug) > 64 or not KEBAB_RE.match(slug) or slug.lower() in RESERVED_SLUGS:
         raise ValueError(f"Invalid `name` identifier: '{slug}' (kebab-case <= 64 required)")
 
     base = skills_dir.resolve()
     target_dir = (base / slug).resolve()
-    if target_dir.parent != base:
+    if target_dir.parent != base or target_dir == (base / "dist").resolve():
         raise ValueError("Target path is outside the allowed skills directory")
 
     if create_only and target_dir.exists():
