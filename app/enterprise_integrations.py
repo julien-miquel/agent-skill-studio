@@ -820,6 +820,9 @@ def sign_skill_zip_bundle(
     signer_identity: str = "agent-skill-studio",
 ) -> dict[str, Any]:
     """Generates a deterministic SHA-256 + in-toto attestation + optional HMAC/Cosign signature for a skill `.zip`."""
+    if not slug or not KEBAB_RE.match(slug):
+        raise ValueError(f"Invalid skill slug: '{slug}'")
+
     zip_sha256 = hashlib.sha256(zip_bytes).hexdigest()
     file_digests = _compute_zip_entry_digests(zip_bytes)
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -859,9 +862,17 @@ def sign_skill_zip_bundle(
     if output_dir is not None:
         out_p = pathlib.Path(output_dir)
         out_p.mkdir(parents=True, exist_ok=True)
+        resolved_out = out_p.resolve()
         zip_fp = out_p / f"{slug}.zip"
         sha_fp = out_p / f"{slug}.zip.sha256"
         att_fp = out_p / f"{slug}.attestation.json"
+
+        if (
+            not zip_fp.resolve().is_relative_to(resolved_out)
+            or not sha_fp.resolve().is_relative_to(resolved_out)
+            or not att_fp.resolve().is_relative_to(resolved_out)
+        ):
+            raise ValueError(f"Target path is outside the allowed output directory: '{slug}'")
 
         zip_fp.write_bytes(zip_bytes)
         sha_fp.write_text(f"{zip_sha256}  {slug}.zip\n", encoding="utf-8")
@@ -875,6 +886,11 @@ def sign_skill_zip_bundle(
             else:
                 sig_fp = out_p / f"{slug}.zip.sig"
                 bundle_fp = out_p / f"{slug}.zip.cosign.bundle"
+                if (
+                    not sig_fp.resolve().is_relative_to(resolved_out)
+                    or not bundle_fp.resolve().is_relative_to(resolved_out)
+                ):
+                    raise ValueError(f"Target path is outside the allowed output directory: '{slug}'")
                 cmd = [cosign_bin, "sign-blob", "--yes", "--output-signature", str(sig_fp), "--bundle", str(bundle_fp)]
                 if cosign_key:
                     cmd.extend(["--key", cosign_key])

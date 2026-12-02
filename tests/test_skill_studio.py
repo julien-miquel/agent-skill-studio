@@ -1313,6 +1313,15 @@ class AgentSkillStudioTest(unittest.TestCase):
             bad_zip = app.verify_skill_zip_signature(tampered_zip, sign_res["attestation"], hmac_secret="enterprise-ci-secret")
             self.assertFalse(bad_zip["verified"])
 
+            # Path traversal slugs must be rejected
+            for bad_slug in ["../../../../tmp/pwned", "../evil", "/etc/passwd", "evil/skill", "evil\\skill"]:
+                with self.assertRaises(ValueError):
+                    app.sign_skill_zip_bundle(
+                        slug=bad_slug,
+                        zip_bytes=zbytes,
+                        output_dir=tmpdir,
+                    )
+
             # 3. CLI `security --format sarif --sarif-out ... --sign-out ...`
             sarif_fp = pathlib.Path(tmpdir) / "out.sarif"
             signed_dir = pathlib.Path(tmpdir) / "signed"
