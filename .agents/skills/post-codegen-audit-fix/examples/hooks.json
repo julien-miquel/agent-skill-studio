@@ -1,0 +1,12 @@
+{
+  "post-codegen-audit-fix": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 .agents/skills/post-codegen-audit-fix/scripts/audit_and_fix.py --jetski-stop-hook",
+        "timeout": 25
+      }
+    ]
+  }
+}

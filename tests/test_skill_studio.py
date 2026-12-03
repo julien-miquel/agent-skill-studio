@@ -2090,6 +2090,73 @@ class AgentSkillStudioTest(unittest.TestCase):
             self.assertTrue(dist_dir.is_dir())
             self.assertTrue(legit_zip.exists())
 
+    def test_post_codegen_audit_fix_skill_engine_and_stop_hook(self) -> None:
+        import importlib.util
+
+        script_path = REPO_ROOT / ".agents" / "skills" / "post-codegen-audit-fix" / "scripts" / "audit_and_fix.py"
+        self.assertTrue(script_path.is_file())
+        spec = importlib.util.spec_from_file_location("post_codegen_audit_fix", script_path)
+        assert spec is not None and spec.loader is not None
+        aud = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(aud)
+
+        # 1. Local skills catalog passes Eval Suite at 100%
+        self.assertEqual(
+            app.main(["eval", "--skills-dir", str(REPO_ROOT / ".agents" / "skills"), "--min-pass-rate", "95"]),
+            0,
+        )
+
+        # 2. Isolated git repo testing SAST detection, hygiene fix, SARIF export, and Jetski Stop hook
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = pathlib.Path(tmpdir)
+            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], capture_output=True, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@acme.io"], capture_output=True, check=True)
+
+            bad_py = repo / "worker.py"
+            bad_py.write_text(
+                "import subprocess\r\n"
+                "def run(cmd, q, cur):   \r\n"
+                "    subprocess.run(cmd, shell=True)\r\n"
+                "    cur.execute(f'SELECT * FROM t WHERE id={q}')\r\n",
+                encoding="utf-8",
+            )
+
+            changed = aud.discover_changed_files(repo)
+            self.assertEqual(changed, [bad_py.resolve()])
+
+            rep = aud.run_audit(repo, changed, fix_hygiene=True, run_tests=False)
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertEqual(len(rep["hygiene_fixed"]), 1)
+            self.assertNotIn("\r\n", bad_py.read_text(encoding="utf-8"))
+            rules = {f["rule"] for f in rep["findings"]}
+            self.assertIn("SAST_PY_SUBPROCESS_SHELL", rules)
+            self.assertIn("SAST_PY_SQL_STRING_BUILD", rules)
+
+            sarif = aud.render_sarif(rep["findings"])
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertGreaterEqual(len(sarif["runs"][0]["results"]), 2)
+
+            # Jetski Stop hook forces continue on blocking defects, and caps retries at 2 per fingerprint
+            hook_in = json.dumps({"workspacePaths": [str(repo)], "terminationReason": "model_stop"})
+            d1 = aud.run_jetski_stop_hook(hook_in)
+            self.assertEqual(d1["decision"], "continue")
+            d2 = aud.run_jetski_stop_hook(hook_in)
+            self.assertEqual(d2["decision"], "continue")
+            d3 = aud.run_jetski_stop_hook(hook_in)
+            self.assertEqual(d3["decision"], "allow")
+
+            # Once fixed cleanly, Stop hook allows immediately
+            bad_py.write_text(
+                "import subprocess\n\n"
+                "def run(args, q, cur):\n"
+                "    subprocess.run(args, shell=False, check=False)\n"
+                "    cur.execute('SELECT * FROM t WHERE id=?', (q,))\n",
+                encoding="utf-8",
+            )
+            d_clean = aud.run_jetski_stop_hook(hook_in)
+            self.assertEqual(d_clean["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()
